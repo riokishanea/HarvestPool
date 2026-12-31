@@ -18,8 +18,14 @@ import {
 import { hashPhone, maskPhone } from "@/lib/db/supabase";
 import { parseVfpckHtml } from "@/lib/market/vfpck";
 import {
+  buildInlineKeyboard,
+  normalizeTelegramCommand,
+  whatsappMarkdownToTelegramHtml,
+} from "@/lib/telegram/format";
+import {
   buildTwiMLResponse,
   escapeXml,
+  formatWhatsAppPlainTextReply,
   processWhatsAppMessage,
   processWhatsAppMessageAsync,
 } from "@/lib/whatsapp/bot-engine";
@@ -217,6 +223,42 @@ describe("WhatsApp bot engine & TwiML escaping", () => {
     expect(invalidGrade.poolMutated).toBeUndefined();
     expect(invalidGrade.text).toContain("Grade A");
   });
+
+  it("formats plain-text Twilio replies and clamps oversized TwiML messages", () => {
+    const menu = processWhatsAppMessage({ phone: "tw1", text: "hi" });
+    const menuText = formatWhatsAppPlainTextReply(menu);
+    expect(menuText).toContain("_Reply 1–5 (or 0 anytime for Menu)_");
+    expect(menuText.match(/1\. Breakeven/g)).toHaveLength(1);
+
+    const cropStep = processWhatsAppMessage({ phone: "tw1", text: "1" });
+    const cropText = formatWhatsAppPlainTextReply(cropStep);
+    expect(cropText).toContain("• 1. Tomato");
+    expect(cropText).toContain("• 5. Paddy");
+
+    const auditStep = processWhatsAppMessage({ phone: "tw2", text: "3" });
+    const auditText = formatWhatsAppPlainTextReply(auditStep);
+    expect(auditText).toContain("• *sample*");
+    expect(auditText).toContain("• *check bill*");
+
+    const longTwiml = buildTwiMLResponse("a".repeat(2000));
+    const match = longTwiml.match(/<Message>(.*)<\/Message>/);
+    expect(match).not.toBeNull();
+    expect(match![1].length).toBeLessThanOrEqual(1600);
+    expect(match![1].endsWith("...")).toBe(true);
+  });
+
+  it("uses Twilio ProfileName when persisting WhatsApp pool joins", async () => {
+    const reply = await processWhatsAppMessageAsync({
+      phone: "whatsapp:+919847066554",
+      text: "350 A",
+      profileName: "Kiran Menon",
+    });
+    expect(reply.poolMutated).toBe(true);
+    expect(reply.slipText).toContain("Kiran Menon");
+    const db = await listFarmersAsync({ search: "Kiran Menon" });
+    expect(db.farmers).toHaveLength(1);
+    expect(db.farmers[0].name).toBe("Kiran Menon");
+  });
 });
 
 describe("Farmer Database repository & PII masking", () => {
@@ -324,5 +366,38 @@ describe("Live VFPCK parser & bill audit persistence", () => {
     expect(saved.summary.totalAudits).toBe(3);
     expect(saved.summary.overchargedCount).toBe(2);
     expect(saved.summary.totalOverchargesFlaggedInr).toBe(4832);
+  });
+});
+
+describe("Telegram bot formatting helpers", () => {
+  it("normalizes slash commands cleanly", () => {
+    expect(normalizeTelegramCommand("/start")).toBe("hi");
+    expect(normalizeTelegramCommand("/start demo")).toBe("hi");
+    expect(normalizeTelegramCommand("/rates@HarvestPoolBot")).toBe("4");
+    expect(normalizeTelegramCommand("/ml")).toBe("ml");
+    expect(normalizeTelegramCommand("/join")).toBe("2");
+    expect(normalizeTelegramCommand("300 A")).toBe("300 A");
+  });
+
+  it("escapes HTML and converts WhatsApp markdown to Telegram HTML", () => {
+    const html = whatsappMarkdownToTelegramHtml(
+      "*HarvestPool* <ok> & _Live VFPCK Kerala_\nNet: ₹11,987"
+    );
+    expect(html).toBe(
+      "<b>HarvestPool</b> &lt;ok&gt; &amp; <i>Live VFPCK Kerala</i>\nNet: ₹11,987"
+    );
+  });
+
+  it("groups inline keyboard buttons and caps callback_data to 64 UTF-8 bytes", () => {
+    const rows = buildInlineKeyboard([
+      { id: "1", label: "Short A", value: "1" },
+      { id: "2", label: "Short B", value: "2" },
+      { id: "3", label: "1. ബ്രേക്ക് ഈവൻ & മണ്ഡി", value: "1" },
+      { id: "4", label: "Long", value: "x".repeat(80) },
+    ]);
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toHaveLength(2);
+    expect(rows[1]).toHaveLength(1);
+    expect(Buffer.byteLength(rows[2][0].callback_data, "utf8")).toBeLessThanOrEqual(64);
   });
 });

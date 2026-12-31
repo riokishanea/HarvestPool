@@ -409,12 +409,13 @@ function runSampleAudit(lang: Language): InternalBotReply {
  * 100% deterministic, tap-navigable bilingual WhatsApp bot engine.
  */
 function processWhatsAppMessageInternal(
-  params: { phone: string; text: string; language?: Language },
+  params: { phone: string; text: string; language?: Language; profileName?: string },
   ctx?: EngineContext
 ): InternalBotReply {
   const phone = (params.phone || "demo-farmer").trim();
   const raw = (params.text || "").trim();
   const lower = raw.toLowerCase();
+  const senderName = (params.profileName || "").trim().slice(0, 60) || "WhatsApp Farmer";
 
   const session: BotSession = getBotSession(phone);
   if (params.language === "en" || params.language === "ml") {
@@ -462,7 +463,7 @@ function processWhatsAppMessageInternal(
       const weight = Number(joinShortcut[1]);
       if (weight > 0 && weight <= 10000) {
         const grade = joinShortcut[2].toUpperCase() as QualityGrade;
-        return joinPoolAndReply(phone, weight, grade, "WhatsApp Farmer", lang, ctx);
+        return joinPoolAndReply(phone, weight, grade, senderName, lang, ctx);
       }
     }
 
@@ -641,7 +642,7 @@ function processWhatsAppMessageInternal(
     case "pool_name": {
       const weightKg = session.weightKg ?? 400;
       const grade = session.grade ?? "A";
-      return joinPoolAndReply(phone, weightKg, grade, raw || "Village Farmer", lang, ctx);
+      return joinPoolAndReply(phone, weightKg, grade, raw || senderName, lang, ctx);
     }
 
     case "audit_weight": {
@@ -859,8 +860,40 @@ export function processWhatsAppMessage(params: {
   phone: string;
   text: string;
   language?: Language;
+  profileName?: string;
 }): WhatsAppBotReply {
   return processWhatsAppMessageInternal(params);
+}
+
+/**
+ * Formats quick replies as scannable plain-text options for channels
+ * that cannot render interactive tap buttons (e.g., Twilio Sandbox TwiML).
+ */
+export function formatWhatsAppPlainTextReply(reply: WhatsAppBotReply): string {
+  if (!reply.quickReplies.length) {
+    return reply.text;
+  }
+
+  if (reply.channelHint === "menu") {
+    const hint =
+      reply.language === "ml"
+        ? "_1–5 നമ്പർ അയക്കുക (മെനുവിന് 0)_"
+        : "_Reply 1–5 (or 0 anytime for Menu)_";
+    return `${reply.text}\n\n${hint}`;
+  }
+
+  const lines = reply.quickReplies.map((qr) => {
+    if (qr.label.startsWith(`${qr.value}.`)) {
+      return `• ${qr.label}`;
+    }
+    if (qr.label.trim().toLowerCase() === qr.value.trim().toLowerCase()) {
+      return `• *${qr.value}*`;
+    }
+    return `• *${qr.value}* — ${qr.label}`;
+  });
+
+  const heading = reply.language === "ml" ? "*മറുപടി അയക്കുക:*" : "*Reply with:*";
+  return `${reply.text}\n\n${heading}\n${lines.join("\n")}`;
 }
 
 export function escapeXml(str: string): string {
@@ -873,7 +906,8 @@ export function escapeXml(str: string): string {
 }
 
 export function buildTwiMLResponse(message: string): string {
-  return `<?xml version="1.0" encoding="UTF-8"?><Response><Message>${escapeXml(message)}</Message></Response>`;
+  const safeMsg = message.length > 1590 ? `${message.slice(0, 1587)}...` : message;
+  return `<?xml version="1.0" encoding="UTF-8"?><Response><Message>${escapeXml(safeMsg)}</Message></Response>`;
 }
 
 /**
@@ -885,7 +919,9 @@ export async function processWhatsAppMessageAsync(params: {
   phone: string;
   text: string;
   language?: Language;
+  profileName?: string;
 }): Promise<WhatsAppBotReply> {
+  const senderName = (params.profileName || "").trim().slice(0, 60) || "WhatsApp Farmer";
   const [sessionBefore, poolState] = await Promise.all([
     getBotSessionAsync(params.phone),
     getPoolStateAsync(),
@@ -945,7 +981,7 @@ export async function processWhatsAppMessageAsync(params: {
   if (rawReply.pendingAudit) {
     await saveBillAuditAsync({
       ...rawReply.pendingAudit,
-      farmerName: "WhatsApp Farmer",
+      farmerName: senderName,
       channel: "whatsapp",
     }).catch(() => undefined);
   }

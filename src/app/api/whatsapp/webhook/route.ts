@@ -2,7 +2,11 @@ import crypto from "crypto";
 import { NextResponse } from "next/server";
 import { getPoolStateAsync } from "@/lib/db/repository";
 import { maskPhone } from "@/lib/db/supabase";
-import { buildTwiMLResponse, processWhatsAppMessageAsync } from "@/lib/whatsapp/bot-engine";
+import {
+  buildTwiMLResponse,
+  formatWhatsAppPlainTextReply,
+  processWhatsAppMessageAsync,
+} from "@/lib/whatsapp/bot-engine";
 import type { Language } from "@/types/harvestpool";
 
 function safeEqual(a: string, b: string): boolean {
@@ -20,9 +24,11 @@ function verifyMetaSignature(rawBody: string, header: string | null, secret: str
 }
 
 function getPublicRequestUrl(request: Request): string {
-  const forwardedHost = request.headers.get("x-forwarded-host");
-  if (!forwardedHost) return request.url;
-  const proto = request.headers.get("x-forwarded-proto") || "https";
+  const rawHost = request.headers.get("x-forwarded-host");
+  if (!rawHost) return request.url;
+  const forwardedHost = rawHost.split(",")[0].trim();
+  const rawProto = request.headers.get("x-forwarded-proto") || "https";
+  const proto = rawProto.split(",")[0].trim() || "https";
   const parsed = new URL(request.url);
   return `${proto}://${forwardedHost}${parsed.pathname}${parsed.search}`;
 }
@@ -34,10 +40,12 @@ function verifyTwilioSignature(
   authToken: string
 ): boolean {
   if (!signature) return false;
-  const keys = Array.from(params.keys()).sort();
+  const keys = Array.from(new Set(params.keys())).sort();
   let data = url;
   for (const key of keys) {
-    data += key + (params.get(key) ?? "");
+    for (const val of params.getAll(key)) {
+      data += key + val;
+    }
   }
   const expected = crypto.createHmac("sha1", authToken).update(data, "utf8").digest("base64");
   return safeEqual(signature, expected);
@@ -81,25 +89,40 @@ export async function POST(request: Request) {
   // 1. Twilio WhatsApp Form-Encoded Webhook
   if (contentType.includes("application/x-www-form-urlencoded")) {
     const form = new URLSearchParams(rawBody);
+    const publicUrl = getPublicRequestUrl(request);
     const twilioToken = process.env.TWILIO_AUTH_TOKEN;
     if (twilioToken) {
       const sig = request.headers.get("x-twilio-signature");
-      if (!verifyTwilioSignature(getPublicRequestUrl(request), form, sig, twilioToken)) {
+      if (!verifyTwilioSignature(publicUrl, form, sig, twilioToken)) {
+        console.warn("Invalid Twilio signature for URL:", publicUrl);
         return new Response("Invalid Twilio signature", { status: 403 });
       }
     }
     const from = (form.get("From") || "twilio-farmer").slice(0, 40);
     const body = (form.get("Body") || "").slice(0, 200);
-    const reply = await processWhatsAppMessageAsync({
-      phone: from,
-      text: body,
-    });
-    const xml = buildTwiMLResponse(reply.text);
+    const profileName = (form.get("ProfileName") || "").trim().slice(0, 60) || undefined;
 
-    return new Response(xml, {
-      status: 200,
-      headers: { "Content-Type": "text/xml; charset=utf-8" },
-    });
+    try {
+      const reply = await processWhatsAppMessageAsync({
+        phone: from,
+        text: body,
+        profileName,
+      });
+      const xml = buildTwiMLResponse(formatWhatsAppPlainTextReply(reply));
+      return new Response(xml, {
+        status: 200,
+        headers: { "Content-Type": "text/xml; charset=utf-8" },
+      });
+    } catch (err) {
+      console.error("Twilio webhook processing error:", err);
+      const xml = buildTwiMLResponse(
+        "HarvestPool is temporarily busy. Please reply 0 for the menu in a moment."
+      );
+      return new Response(xml, {
+        status: 200,
+        headers: { "Content-Type": "text/xml; charset=utf-8" },
+      });
+    }
   }
 
   let bodyJson: Record<string, unknown> = {};
@@ -175,7 +198,7 @@ export async function POST(request: Request) {
               messaging_product: "whatsapp",
               to: rawFrom,
               type: "text",
-              text: { body: reply.text.slice(0, 4096) },
+              text: { body: formatWhatsAppPlainTextReply(reply).slice(0, 4096) },
             };
 
         await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
