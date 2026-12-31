@@ -1,7 +1,13 @@
+import { BILL_AUDIT_PRESETS } from "@/constants/apmc-rules";
 import { DEFAULT_TOMATO_POOL } from "@/constants/crops-and-mandis";
+import { auditBuyerBill } from "@/lib/finance/auditor";
 import { calculateTruckPool } from "@/lib/finance/truck-pool";
 import { maskPhone } from "@/lib/db/supabase";
 import type {
+  BillAuditInput,
+  BillAuditRecord,
+  BillAuditResult,
+  BillAuditSummary,
   BotSession,
   CropId,
   FarmerChannel,
@@ -16,7 +22,9 @@ interface StoreState {
   farmers: FarmerRecord[];
   poolConfig: TruckPoolConfig;
   sessions: Map<string, BotSession>;
+  billAudits: BillAuditRecord[];
   farmerSeq: number;
+  auditSeq: number;
 }
 
 const DEFAULT_FARMER_RECORDS: FarmerRecord[] = [
@@ -112,13 +120,71 @@ function buildSeededPool(): TruckPoolConfig {
   return base;
 }
 
+function buildSeededAudits(): BillAuditRecord[] {
+  const unfairInput = BILL_AUDIT_PRESETS["unfair-broker"].input;
+  const unfairResult = auditBuyerBill(unfairInput);
+  const fairInput = BILL_AUDIT_PRESETS["fair-apmc"].input;
+  const fairResult = auditBuyerBill(fairInput);
+
+  return [
+    {
+      id: "audit-1",
+      farmerName: "Ramesh Nair",
+      channel: "whatsapp",
+      weightKg: unfairInput.weightKg,
+      agreedRatePerKg: unfairInput.agreedRatePerKg,
+      commissionCharged: unfairInput.commissionCharged,
+      moistureCutKg: unfairInput.moistureCutKg,
+      handlingFeesCharged: unfairInput.handlingFeesCharged,
+      netPaidByBuyer: unfairInput.netPaidByBuyer,
+      commissionCapPct: unfairResult.commissionCapPct,
+      expectedFairPayout: unfairResult.expectedFairPayout,
+      actualSlipPayout: unfairResult.actualSlipPayout,
+      totalIllegalOvercharge: unfairResult.totalIllegalOvercharge,
+      verdict: unfairResult.verdict,
+      flags: unfairResult.flags,
+      createdAt: "2026-12-31T09:45:00+05:30",
+    },
+    {
+      id: "audit-2",
+      farmerName: "Lakshmi Devi",
+      channel: "krishibhavan-walkin",
+      weightKg: fairInput.weightKg,
+      agreedRatePerKg: fairInput.agreedRatePerKg,
+      commissionCharged: fairInput.commissionCharged,
+      moistureCutKg: fairInput.moistureCutKg,
+      handlingFeesCharged: fairInput.handlingFeesCharged,
+      netPaidByBuyer: fairInput.netPaidByBuyer,
+      commissionCapPct: fairResult.commissionCapPct,
+      expectedFairPayout: fairResult.expectedFairPayout,
+      actualSlipPayout: fairResult.actualSlipPayout,
+      totalIllegalOvercharge: fairResult.totalIllegalOvercharge,
+      verdict: fairResult.verdict,
+      flags: fairResult.flags,
+      createdAt: "2026-12-31T10:20:00+05:30",
+    },
+  ];
+}
+
+function computeAuditSummary(audits: BillAuditRecord[]): BillAuditSummary {
+  return {
+    totalAudits: audits.length,
+    overchargedCount: audits.filter((a) => a.verdict === "overcharged").length,
+    totalOverchargesFlaggedInr: Math.round(
+      audits.reduce((sum, a) => sum + a.totalIllegalOvercharge, 0)
+    ),
+  };
+}
+
 function getStore(): StoreState {
   if (!globalForStore.__harvestPoolStore) {
     globalForStore.__harvestPoolStore = {
       farmers: DEFAULT_FARMER_RECORDS.map((f) => ({ ...f })),
       poolConfig: buildSeededPool(),
       sessions: new Map<string, BotSession>(),
+      billAudits: buildSeededAudits(),
       farmerSeq: 6,
+      auditSeq: 3,
     };
   }
   return globalForStore.__harvestPoolStore;
@@ -413,12 +479,14 @@ export function updatePoolConfig(
   patch: Partial<
     Pick<
       TruckPoolConfig,
+      | "cropId"
       | "targetMandiName"
       | "targetMandiNameMl"
       | "windowHours"
       | "gradeARatePerKg"
       | "gradeBRatePerKg"
       | "localBrokerRatePerKg"
+      | "cityRetailRatePerKg"
       | "apmcFeePct"
       | "truckHireCost"
       | "truckCapacityKg"
@@ -431,11 +499,82 @@ export function updatePoolConfig(
   return { config, result: calculateTruckPool(config) };
 }
 
+export function addExistingFarmerToPool(
+  farmerId: string,
+  weightKg: number,
+  grade: QualityGrade
+): { config: TruckPoolConfig; result: TruckPoolResult; addedId: string } | null {
+  const store = getStore();
+  const farmer = store.farmers.find((f) => f.id === farmerId);
+  if (!farmer) return null;
+
+  const addedId = `f-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  store.poolConfig.entries.push({
+    id: addedId,
+    farmerId: farmer.id,
+    name: farmer.name,
+    phone: farmer.phoneMasked,
+    village: farmer.village,
+    weightKg: Math.max(1, Math.round(Number(weightKg) || 0)),
+    grade: grade === "B" ? "B" : "A",
+    channel: farmer.channel,
+    joinedAt: new Date().toISOString(),
+  });
+
+  const config = clonePoolConfig(store.poolConfig);
+  return { config, result: calculateTruckPool(config), addedId };
+}
+
+export function listBillAudits(): {
+  audits: BillAuditRecord[];
+  summary: BillAuditSummary;
+} {
+  const store = getStore();
+  const audits = store.billAudits.map((a) => ({ ...a }));
+  return { audits, summary: computeAuditSummary(audits) };
+}
+
+export function saveBillAudit(
+  input: BillAuditInput & { farmerName?: string; channel?: FarmerChannel }
+): {
+  audit: BillAuditRecord;
+  result: BillAuditResult;
+  audits: BillAuditRecord[];
+  summary: BillAuditSummary;
+} {
+  const store = getStore();
+  const result = auditBuyerBill(input);
+  const audit: BillAuditRecord = {
+    id: `audit-${store.auditSeq++}`,
+    farmerName: (input.farmerName || "Village Farmer").trim().slice(0, 60),
+    channel: input.channel === "whatsapp" ? "whatsapp" : "krishibhavan-walkin",
+    weightKg: input.weightKg,
+    agreedRatePerKg: input.agreedRatePerKg,
+    commissionCharged: input.commissionCharged,
+    moistureCutKg: input.moistureCutKg,
+    handlingFeesCharged: input.handlingFeesCharged,
+    netPaidByBuyer: input.netPaidByBuyer,
+    commissionCapPct: result.commissionCapPct,
+    expectedFairPayout: result.expectedFairPayout,
+    actualSlipPayout: result.actualSlipPayout,
+    totalIllegalOvercharge: result.totalIllegalOvercharge,
+    verdict: result.verdict,
+    flags: result.flags,
+    createdAt: new Date().toISOString(),
+  };
+
+  store.billAudits.unshift(audit);
+  const audits = store.billAudits.map((a) => ({ ...a }));
+  return { audit: { ...audit }, result, audits, summary: computeAuditSummary(audits) };
+}
+
 export function resetPoolState(): { config: TruckPoolConfig; result: TruckPoolResult } {
   const store = getStore();
   store.farmers = DEFAULT_FARMER_RECORDS.map((f) => ({ ...f }));
   store.poolConfig = buildSeededPool();
+  store.billAudits = buildSeededAudits();
   store.farmerSeq = 6;
+  store.auditSeq = 3;
   const config = clonePoolConfig(store.poolConfig);
   return { config, result: calculateTruckPool(config) };
 }

@@ -1,17 +1,21 @@
 import { DEFAULT_TOMATO_POOL } from "@/constants/crops-and-mandis";
 import { getSupabaseAdmin, hashPhone, isSupabaseConfigured, maskPhone } from "@/lib/db/supabase";
+import { auditBuyerBill } from "@/lib/finance/auditor";
 import { calculateTruckPool } from "@/lib/finance/truck-pool";
 import {
+  addExistingFarmerToPool,
   addFarmerToPool,
   addTruckBid,
   createFarmer,
   deleteFarmerRecord,
   getBotSession,
   getPoolState,
+  listBillAudits,
   listFarmers,
   removeFarmerFromPool,
   resetBotSession,
   resetPoolState,
+  saveBillAudit,
   selectTruckBid,
   setBotSession,
   updateFarmerInPool,
@@ -19,11 +23,18 @@ import {
   updatePoolConfig,
 } from "@/lib/store/pool-store";
 import type {
+  AuditFlag,
+  BillAuditInput,
+  BillAuditRecord,
+  BillAuditResult,
+  BillAuditSummary,
   BotSession,
   CropId,
+  CropMarketSnapshot,
   FarmerChannel,
   FarmerRecord,
   Language,
+  LiveMandiQuote,
   PoolFarmerEntry,
   QualityGrade,
   StorageMode,
@@ -530,12 +541,14 @@ export async function updatePoolAsync(
   patch: Partial<
     Pick<
       TruckPoolConfig,
+      | "cropId"
       | "targetMandiName"
       | "targetMandiNameMl"
       | "windowHours"
       | "gradeARatePerKg"
       | "gradeBRatePerKg"
       | "localBrokerRatePerKg"
+      | "cityRetailRatePerKg"
       | "apmcFeePct"
     >
   >
@@ -546,6 +559,7 @@ export async function updatePoolAsync(
   }
 
   const dbPatch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+  if (patch.cropId !== undefined) dbPatch.crop_id = patch.cropId;
   if (patch.targetMandiName !== undefined) dbPatch.target_mandi_name = patch.targetMandiName;
   if (patch.targetMandiNameMl !== undefined) dbPatch.target_mandi_name_ml = patch.targetMandiNameMl;
   if (patch.windowHours !== undefined) dbPatch.window_hours = Math.round(patch.windowHours);
@@ -554,12 +568,260 @@ export async function updatePoolAsync(
   if (patch.localBrokerRatePerKg !== undefined) {
     dbPatch.local_broker_rate_per_kg = patch.localBrokerRatePerKg;
   }
+  if (patch.cityRetailRatePerKg !== undefined) {
+    dbPatch.city_retail_rate_per_kg = patch.cityRetailRatePerKg;
+  }
   if (patch.apmcFeePct !== undefined) dbPatch.apmc_fee_pct = patch.apmcFeePct;
 
   const { error } = await db.from("truck_pools").update(dbPatch).eq("id", DEFAULT_POOL_ID);
   if (error) throw new Error(error.message);
 
   return getPoolStateAsync();
+}
+
+export async function assignFarmerToPoolAsync(
+  farmerId: string,
+  weightKg: number,
+  grade: QualityGrade
+): Promise<{
+  config: TruckPoolConfig;
+  result: TruckPoolResult;
+  addedId: string;
+  storageMode: StorageMode;
+} | null> {
+  const db = getSupabaseAdmin();
+  if (!db) {
+    const added = addExistingFarmerToPool(farmerId, weightKg, grade);
+    return added ? { ...added, storageMode: "memory-demo" } : null;
+  }
+
+  const { data: farmer, error: fErr } = await db
+    .from("farmers")
+    .select("id, channel")
+    .eq("id", farmerId)
+    .maybeSingle();
+  if (fErr) throw new Error(fErr.message);
+  if (!farmer) return null;
+
+  const addedId = `f-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const { error } = await db.from("pool_entries").insert({
+    id: addedId,
+    pool_id: DEFAULT_POOL_ID,
+    farmer_id: Number(farmer.id),
+    weight_kg: Math.max(1, Math.round(weightKg)),
+    grade: grade === "B" ? "B" : "A",
+    joined_via: farmer.channel === "krishibhavan-walkin" ? "krishibhavan-walkin" : "whatsapp",
+  });
+  if (error) throw new Error(error.message);
+
+  const pool = await getPoolStateAsync();
+  return { ...pool, addedId };
+}
+
+interface DbMandiPriceRow {
+  id: string;
+  crop_id: CropId;
+  market_slug: string;
+  market_name: string;
+  market_name_ml: string;
+  distance_km: number;
+  grade_a_rate: number | string;
+  grade_b_rate: number | string;
+  retail_rate: number | string;
+  solo_truck_cost: number | string;
+  apmc_fee_pct: number | string;
+  source: string;
+  market_date: string;
+  fetched_at: string;
+}
+
+export async function getCachedMandiPricesAsync(
+  cropId: CropId
+): Promise<CropMarketSnapshot | null> {
+  const db = getSupabaseAdmin();
+  if (!db) return null;
+
+  const { data, error } = await db
+    .from("mandi_prices")
+    .select("*")
+    .eq("crop_id", cropId)
+    .order("distance_km", { ascending: true });
+
+  if (error || !data || data.length === 0) return null;
+
+  const rows = data as DbMandiPriceRow[];
+  const mandis: LiveMandiQuote[] = rows.map((row) => ({
+    id: row.market_slug,
+    name: row.market_name,
+    nameMl: row.market_name_ml,
+    distanceKm: Number(row.distance_km),
+    gradeARatePerKg: Number(row.grade_a_rate),
+    gradeBRatePerKg: Number(row.grade_b_rate),
+    retailRatePerKg: Number(row.retail_rate),
+    soloTruckCost: Number(row.solo_truck_cost),
+    apmcFeePct: Number(row.apmc_fee_pct),
+  }));
+
+  const minWp = Math.min(...mandis.map((m) => m.gradeARatePerKg));
+  const cityRetail = mandis[0]?.retailRatePerKg ?? Math.round(minWp * 1.4);
+
+  return {
+    cropId,
+    source: "supabase-cache",
+    sourceLabel: `Supabase Cache (${rows[0].market_date})`,
+    marketDate: rows[0].market_date,
+    fetchedAt: rows[0].fetched_at,
+    localBrokerRatePerKg: Math.max(1, Math.min(minWp - 2, Math.round(minWp * 0.72))),
+    cityRetailRatePerKg: cityRetail,
+    mandis,
+    totalMarketsParsed: mandis.length,
+  };
+}
+
+export async function upsertMandiPricesAsync(snapshot: CropMarketSnapshot): Promise<void> {
+  const db = getSupabaseAdmin();
+  if (!db || snapshot.mandis.length === 0) return;
+
+  const payload = snapshot.mandis.map((m) => ({
+    id: `${snapshot.cropId}:${m.id}`,
+    crop_id: snapshot.cropId,
+    market_slug: m.id,
+    market_name: m.name,
+    market_name_ml: m.nameMl,
+    distance_km: Math.max(1, Math.round(m.distanceKm)),
+    grade_a_rate: m.gradeARatePerKg,
+    grade_b_rate: m.gradeBRatePerKg,
+    retail_rate: m.retailRatePerKg,
+    solo_truck_cost: m.soloTruckCost,
+    apmc_fee_pct: m.apmcFeePct,
+    source: snapshot.source,
+    market_date: snapshot.marketDate,
+    fetched_at: snapshot.fetchedAt,
+  }));
+
+  const { error } = await db.from("mandi_prices").upsert(payload, { onConflict: "id" });
+  if (error) {
+    console.warn("upsertMandiPricesAsync failed:", error.message);
+  }
+}
+
+interface DbBillAuditRow {
+  id: number | string;
+  farmer_name: string;
+  channel: FarmerChannel;
+  weight_kg: number | string;
+  agreed_rate_per_kg: number | string;
+  commission_charged: number | string;
+  moisture_cut_kg: number | string;
+  handling_fees_charged: number | string;
+  net_paid_by_buyer: number | string | null;
+  commission_cap_pct: number | string;
+  expected_fair_payout: number | string;
+  actual_slip_payout: number | string;
+  total_illegal_overcharge: number | string;
+  verdict: "clean" | "overcharged";
+  flags: AuditFlag[];
+  created_at: string;
+}
+
+function mapBillAuditRow(row: DbBillAuditRow): BillAuditRecord {
+  return {
+    id: String(row.id),
+    farmerName: row.farmer_name,
+    channel: row.channel,
+    weightKg: Number(row.weight_kg),
+    agreedRatePerKg: Number(row.agreed_rate_per_kg),
+    commissionCharged: Number(row.commission_charged),
+    moistureCutKg: Number(row.moisture_cut_kg),
+    handlingFeesCharged: Number(row.handling_fees_charged),
+    netPaidByBuyer: row.net_paid_by_buyer === null ? undefined : Number(row.net_paid_by_buyer),
+    commissionCapPct: Number(row.commission_cap_pct),
+    expectedFairPayout: Number(row.expected_fair_payout),
+    actualSlipPayout: Number(row.actual_slip_payout),
+    totalIllegalOvercharge: Number(row.total_illegal_overcharge),
+    verdict: row.verdict,
+    flags: Array.isArray(row.flags) ? row.flags : [],
+    createdAt: row.created_at,
+  };
+}
+
+function summarizeAudits(audits: BillAuditRecord[]): BillAuditSummary {
+  return {
+    totalAudits: audits.length,
+    overchargedCount: audits.filter((a) => a.verdict === "overcharged").length,
+    totalOverchargesFlaggedInr: Math.round(
+      audits.reduce((sum, a) => sum + a.totalIllegalOvercharge, 0)
+    ),
+  };
+}
+
+export async function listBillAuditsAsync(): Promise<{
+  audits: BillAuditRecord[];
+  summary: BillAuditSummary;
+  storageMode: StorageMode;
+}> {
+  const db = getSupabaseAdmin();
+  if (!db) {
+    return { ...listBillAudits(), storageMode: "memory-demo" };
+  }
+
+  const { data, error } = await db
+    .from("bill_audits")
+    .select("*")
+    .order("created_at", { ascending: false })
+    .limit(30);
+
+  if (error) throw new Error(error.message);
+
+  const audits = ((data ?? []) as DbBillAuditRow[]).map(mapBillAuditRow);
+  return {
+    audits,
+    summary: summarizeAudits(audits),
+    storageMode: "supabase",
+  };
+}
+
+export async function saveBillAuditAsync(
+  input: BillAuditInput & { farmerName?: string; channel?: FarmerChannel }
+): Promise<{
+  audit: BillAuditRecord;
+  result: BillAuditResult;
+  audits: BillAuditRecord[];
+  summary: BillAuditSummary;
+  storageMode: StorageMode;
+}> {
+  const db = getSupabaseAdmin();
+  if (!db) {
+    return { ...saveBillAudit(input), storageMode: "memory-demo" };
+  }
+
+  const result = auditBuyerBill(input);
+  const { data, error } = await db
+    .from("bill_audits")
+    .insert({
+      farmer_name: (input.farmerName || "Village Farmer").trim().slice(0, 60),
+      channel: input.channel === "whatsapp" ? "whatsapp" : "krishibhavan-walkin",
+      weight_kg: input.weightKg,
+      agreed_rate_per_kg: input.agreedRatePerKg,
+      commission_charged: input.commissionCharged,
+      moisture_cut_kg: input.moistureCutKg,
+      handling_fees_charged: input.handlingFeesCharged,
+      net_paid_by_buyer: input.netPaidByBuyer ?? null,
+      commission_cap_pct: result.commissionCapPct,
+      expected_fair_payout: result.expectedFairPayout,
+      actual_slip_payout: result.actualSlipPayout,
+      total_illegal_overcharge: result.totalIllegalOvercharge,
+      verdict: result.verdict,
+      flags: result.flags,
+    })
+    .select("*")
+    .single();
+
+  if (error || !data) throw new Error(error?.message ?? "Failed to save bill audit");
+
+  const audit = mapBillAuditRow(data as DbBillAuditRow);
+  const list = await listBillAuditsAsync();
+  return { audit, result, audits: list.audits, summary: list.summary, storageMode: "supabase" };
 }
 
 export async function resetPoolAsync(): Promise<{

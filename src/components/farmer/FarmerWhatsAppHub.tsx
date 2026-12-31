@@ -21,6 +21,7 @@ import { WhatsAppPhoneSimulator } from "@/components/farmer/WhatsAppPhoneSimulat
 import { UI_COPY, formatINR, formatNumber } from "@/constants/translations";
 import { useSyncedPool } from "@/hooks/useSyncedPool";
 import type {
+  CropMarketSnapshot,
   Language,
   TruckPoolConfig,
   WhatsAppBotReply,
@@ -28,9 +29,13 @@ import type {
   WhatsAppQuickReply,
 } from "@/types/harvestpool";
 
-const CURL_SNIPPET = `curl -X POST http://localhost:3000/api/whatsapp/webhook \\
+const CURL_SNIPPET = `# Test local webhook
+curl -X POST http://localhost:3000/api/whatsapp/webhook \\
   -H "Content-Type: application/x-www-form-urlencoded" \\
-  -d "From=whatsapp:+919847011201&Body=sample"`;
+  -d "From=whatsapp:+919847011201&Body=sample"
+
+# Twilio / Meta production webhook URL:
+# https://harvestpool-zeta.vercel.app/api/whatsapp/webhook`;
 
 interface VoiceTurn {
   speaker: "farmer" | "bot";
@@ -122,7 +127,21 @@ function buildWelcomeMessage(
 
 export function FarmerWhatsAppHub() {
   const [language, setLanguage] = useState<Language>("en");
-  const { config, result, isOffline, applyState } = useSyncedPool();
+  const { config, result, storageMode, isOffline, applyState } = useSyncedPool();
+  const [liveTomato, setLiveTomato] = useState<CropMarketSnapshot | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/market-rates?crop=tomato", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((snap: CropMarketSnapshot | null) => {
+        if (active && snap) setLiveTomato(snap);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const [messages, setMessages] = useState<WhatsAppMessage[]>(() => [
     buildWelcomeMessage("en", result.slips.length, result.pooledFreightPerKg),
@@ -414,6 +433,39 @@ export function FarmerWhatsAppHub() {
                     {language === "ml" ? "ഓഫ്‌ലൈൻ കാഷ്" : "Offline cache"}
                   </span>
                 ) : null}
+              </div>
+
+              {/* Compact Live Data & DB Status Row */}
+              <div className="flex flex-wrap items-center gap-2 pt-1 text-[0.75rem]">
+                {liveTomato ? (
+                  <span
+                    className={`inline-flex items-center rounded-full px-2.5 py-0.5 font-medium tabular-nums ${
+                      liveTomato.source === "vfpck-live"
+                        ? "bg-[#ECFDF5] text-[#14532D]"
+                        : "bg-[#F2EFE8] text-[#57534E]"
+                    }`}
+                  >
+                    {liveTomato.source === "vfpck-live"
+                      ? `Live VFPCK · ${
+                          liveTomato.mandis.find((m) => m.id === "ernakulam")?.name ??
+                          liveTomato.mandis[0]?.name
+                        } ${formatINR(
+                          liveTomato.mandis.find((m) => m.id === "ernakulam")?.gradeARatePerKg ??
+                            liveTomato.mandis[0]?.gradeARatePerKg ??
+                            0
+                        )}/kg`
+                      : liveTomato.sourceLabel}
+                  </span>
+                ) : null}
+                <span
+                  className={`inline-flex items-center rounded-full px-2.5 py-0.5 font-medium ${
+                    storageMode === "supabase"
+                      ? "bg-[#ECFDF5] text-[#14532D]"
+                      : "bg-[#F2EFE8] text-[#57534E]"
+                  }`}
+                >
+                  {storageMode === "supabase" ? "Supabase DB" : "Demo DB"}
+                </span>
               </div>
             </div>
 

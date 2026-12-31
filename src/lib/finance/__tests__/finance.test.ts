@@ -9,10 +9,14 @@ import { resetPoolState } from "@/lib/store/pool-store";
 import {
   createFarmerAsync,
   deleteFarmerAsync,
+  getPoolStateAsync,
+  listBillAuditsAsync,
   listFarmersAsync,
+  saveBillAuditAsync,
   updateFarmerAsync,
 } from "@/lib/db/repository";
 import { hashPhone, maskPhone } from "@/lib/db/supabase";
+import { parseVfpckHtml } from "@/lib/market/vfpck";
 import {
   buildTwiMLResponse,
   escapeXml,
@@ -254,14 +258,71 @@ describe("Farmer Database repository & PII masking", () => {
     expect(deleted!.result.totalWeightKg).toBe(2515);
   });
 
-  it("persists WhatsApp pool joins into the Farmer DB asynchronously", async () => {
+  it("persists WhatsApp pool joins into the Farmer DB asynchronously without double-counting", async () => {
     const reply = await processWhatsAppMessageAsync({
       phone: "+91 98470 66554",
       text: "300 A",
     });
     expect(reply.poolMutated).toBe(true);
     expect(reply.slipText).toContain("HarvestPool Payout Slip");
+    expect(reply.text).toContain("2,815");
     const db = await listFarmersAsync();
-    expect(db.farmers.length).toBeGreaterThanOrEqual(6);
+    expect(db.farmers.length).toBe(6);
+    const pool = await getPoolStateAsync();
+    expect(pool.result.totalWeightKg).toBe(2815);
+    expect(pool.config.entries.length).toBe(6);
+    expect(pool.result.slips.every((s) => Boolean(s.farmerId))).toBe(true);
+  });
+});
+
+describe("Live VFPCK parser & bill audit persistence", () => {
+  it("parses real VFPCK Kerala Tomato HTML table and skips zero-only rows", () => {
+    const sampleHtml = `
+      <table><tr><td><strong>Date: December&nbsp;30,&nbsp;2026  </strong></td></tr></table>
+      <table>
+        <tr bordercolor="#FFC61A" bgcolor="#FCFCFC">
+          <td>&nbsp;&nbsp; ERNAKULAM </td><td>&nbsp;0 </td><td>&nbsp;0 </td><td>&nbsp;30 </td><td>&nbsp; 35 </td>
+        </tr>
+        <tr bordercolor="#FFC61A" bgcolor="#FCFCFC">
+          <td>&nbsp;&nbsp; THRISSUR </td><td>&nbsp;0 </td><td>&nbsp;0 </td><td>&nbsp;24 </td><td>&nbsp; 30 </td>
+        </tr>
+        <tr bordercolor="#FFC61A" bgcolor="#FCFCFC">
+          <td>&nbsp;&nbsp; MANJERI </td><td>&nbsp;0 </td><td>&nbsp;0 </td><td>&nbsp;23 </td><td>&nbsp; 27 </td>
+        </tr>
+        <tr bordercolor="#FFC61A" bgcolor="#FCFCFC">
+          <td>&nbsp;&nbsp; EMPTY_MKT </td><td>&nbsp;0 </td><td>&nbsp;0 </td><td>&nbsp;0 </td><td>&nbsp; 0 </td>
+        </tr>
+      </table>`;
+
+    const parsed = parseVfpckHtml(sampleHtml, "tomato");
+    expect(parsed.marketDate).toBe("December 30, 2026");
+    expect(parsed.rows).toHaveLength(3);
+    expect(parsed.rows[0]).toEqual({
+      marketRaw: "ERNAKULAM",
+      keralaWp: 0,
+      keralaRp: 0,
+      oosWp: 30,
+      oosRp: 35,
+    });
+    expect(parsed.rows[1].oosWp).toBe(24);
+    expect(parsed.rows[2].oosWp).toBe(23);
+  });
+
+  it("saves and summarizes buyer bill audits accurately", async () => {
+    const before = await listBillAuditsAsync();
+    expect(before.audits.length).toBe(2);
+    expect(before.summary.overchargedCount).toBe(1);
+    expect(before.summary.totalOverchargesFlaggedInr).toBe(2416);
+
+    const saved = await saveBillAuditAsync({
+      ...BILL_AUDIT_PRESETS["unfair-broker"].input,
+      farmerName: "Suresh Kumar",
+      channel: "whatsapp",
+    });
+    expect(saved.audit.verdict).toBe("overcharged");
+    expect(saved.audit.totalIllegalOvercharge).toBe(2416);
+    expect(saved.summary.totalAudits).toBe(3);
+    expect(saved.summary.overchargedCount).toBe(2);
+    expect(saved.summary.totalOverchargesFlaggedInr).toBe(4832);
   });
 });

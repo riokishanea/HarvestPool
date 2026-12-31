@@ -133,6 +133,7 @@ export function calculateTruckPool(config: TruckPoolConfig): TruckPoolResult {
 
     return {
       entryId: entry.id,
+      farmerId: entry.farmerId,
       name: entry.name,
       phone: entry.phone,
       village: entry.village,

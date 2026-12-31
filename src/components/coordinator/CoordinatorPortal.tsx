@@ -48,11 +48,16 @@ export function CoordinatorPortal() {
     config,
     result,
     farmers,
+    audits,
+    auditSummary,
     storageMode,
     isOffline,
     createFarmerProfile,
     updateFarmerProfile,
     deleteFarmerProfile,
+    assignFarmerToPool,
+    applyLiveMarketToPool,
+    saveBillAudit,
     selectBid,
     addBid,
     resetPool,
@@ -372,6 +377,7 @@ export function CoordinatorPortal() {
             lang={lang}
             onSelectBid={selectBid}
             onAddBid={addBid}
+            onApplyLiveMarket={applyLiveMarketToPool}
             onResetPool={resetPool}
           />
         ) : null}
@@ -384,6 +390,7 @@ export function CoordinatorPortal() {
             storageMode={storageMode}
             onCreateFarmer={createFarmerProfile}
             onUpdateFarmer={updateFarmerProfile}
+            onAssignFarmerToPool={assignFarmerToPool}
             onDeleteFarmer={deleteFarmerProfile}
           />
         ) : null}
@@ -392,10 +399,18 @@ export function CoordinatorPortal() {
           <BreakevenAndPulseTab
             lang={lang}
             pooledFreightPerKg={result.pooledFreightPerKg}
+            onApplyMandiToPool={applyLiveMarketToPool}
           />
         ) : null}
 
-        {activeTab === "audit" ? <BillAuditorTab lang={lang} /> : null}
+        {activeTab === "audit" ? (
+          <BillAuditorTab
+            lang={lang}
+            audits={audits}
+            auditSummary={auditSummary}
+            onSaveAudit={saveBillAudit}
+          />
+        ) : null}
       </main>
 
       <footer className="no-print border-t border-[#E5E0D5] bg-white mt-8 pb-[env(safe-area-inset-bottom)]">

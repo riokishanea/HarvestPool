@@ -9,8 +9,10 @@ import {
   addLotToPoolAsync,
   getBotSessionAsync,
   getPoolStateAsync,
+  saveBillAuditAsync,
   setBotSessionAsync,
 } from "@/lib/db/repository";
+import { getLiveMarketSnapshot } from "@/lib/market/vfpck";
 import {
   addFarmerToPool,
   getBotSession,
@@ -19,13 +21,29 @@ import {
   setBotSession,
 } from "@/lib/store/pool-store";
 import type {
+  BillAuditInput,
   BotSession,
   CropId,
+  CropMarketSnapshot,
   Language,
   QualityGrade,
+  TruckPoolConfig,
+  TruckPoolResult,
   WhatsAppBotReply,
   WhatsAppQuickReply,
 } from "@/types/harvestpool";
+
+interface EngineContext {
+  poolState?: { config: TruckPoolConfig; result: TruckPoolResult };
+  marketSnapshot?: CropMarketSnapshot;
+  deferPoolMutation?: boolean;
+  deferAuditSave?: boolean;
+}
+
+interface InternalBotReply extends WhatsAppBotReply {
+  pendingJoin?: { weightKg: number; grade: QualityGrade; name: string };
+  pendingAudit?: BillAuditInput;
+}
 
 function menuReplies(lang: Language): WhatsAppQuickReply[] {
   if (lang === "ml") {
@@ -83,8 +101,11 @@ function parseNumber(raw: string): number | null {
   return Number.isFinite(val) && val >= 0 ? val : null;
 }
 
-function buildMainMenu(lang: Language): WhatsAppBotReply {
-  const { config, result } = getPoolState();
+function buildMainMenu(
+  lang: Language,
+  poolOverride?: { config: TruckPoolConfig; result: TruckPoolResult }
+): WhatsAppBotReply {
+  const { config, result } = poolOverride ?? getPoolState();
   if (lang === "ml") {
     return {
       language: "ml",
@@ -127,10 +148,19 @@ function formatBreakevenSummary(
   cropId: CropId,
   yieldKg: number,
   totalCost: number,
-  lang: Language
+  lang: Language,
+  ctx?: EngineContext
 ): WhatsAppBotReply {
   const crop = CROP_PRESETS[cropId];
-  const pool = getPoolState();
+  const pool = ctx?.poolState ?? getPoolState();
+  const snap = ctx?.marketSnapshot?.cropId === cropId ? ctx.marketSnapshot : undefined;
+  const mandis = snap ? snap.mandis : crop.mandis;
+  const brokerRate = snap ? snap.localBrokerRatePerKg : crop.localBrokerRatePerKg;
+  const retailRate = snap ? snap.cityRetailRatePerKg : crop.cityRetailRatePerKg;
+  const bestMandiRate = snap
+    ? Math.max(...mandis.map((m) => m.gradeARatePerKg))
+    : crop.bestMandiGradeARatePerKg;
+
   const be = calculateBreakeven({
     cropId,
     yieldKg,
@@ -138,18 +168,18 @@ function formatBreakevenSummary(
     fertilizer: totalCost * 0.28,
     labor: totalCost * 0.38,
     other: totalCost * 0.16,
-    localBrokerRatePerKg: crop.localBrokerRatePerKg,
-    bestMandiRatePerKg: crop.bestMandiGradeARatePerKg,
-    cityRetailRatePerKg: crop.cityRetailRatePerKg,
+    localBrokerRatePerKg: brokerRate,
+    bestMandiRatePerKg: bestMandiRate,
+    cityRetailRatePerKg: retailRate,
   });
 
   const pulse = evaluateMarketPulse({
     cropId,
     yieldKg,
     grade: "A",
-    localBrokerRatePerKg: crop.localBrokerRatePerKg,
-    cityRetailRatePerKg: crop.cityRetailRatePerKg,
-    mandis: crop.mandis,
+    localBrokerRatePerKg: brokerRate,
+    cityRetailRatePerKg: retailRate,
+    mandis,
     pooledFreightPerKg: pool.result.pooledFreightPerKg || 1.39,
   });
 
@@ -167,6 +197,11 @@ function formatBreakevenSummary(
           : "HEALTHY (GREEN)";
 
   const best = pulse.netBestMandi;
+  const sourceNote = snap
+    ? `\n_${snap.sourceLabel}_`
+    : lang === "ml"
+      ? `\n_സൂചക APMC/VFPCK നിരക്കുകൾ_`
+      : `\n_Indicative APMC/VFPCK reference rates_`;
 
   if (lang === "ml") {
     return {
@@ -175,13 +210,13 @@ function formatBreakevenSummary(
       text: [
         `*${crop.nameMl} (${formatNumber(yieldKg)} kg) ബ്രേക്ക് ഈവൻ റിപ്പോർട്ട്*`,
         `ചെലവ്: ${formatINR(totalCost)} -> *${formatINR(be.breakevenPerKg, 2)}/kg*`,
-        `ലോക്കൽ ബ്രോക്കർ (${formatINR(crop.localBrokerRatePerKg)}/kg): ${lightWord}`,
+        `ലോക്കൽ ബ്രോക്കർ (${formatINR(brokerRate)}/kg): ${lightWord}`,
         `ഉപഭോക്തൃ രൂപയിലെ കർഷക വിഹിതം: *${formatNumber(be.farmerShareAtBrokerPct, 0)}%* (പാൽ: 70%)`,
         `----------------------------`,
         `ബ്രോക്കർ തുക: ${formatINR(Math.round(pulse.localBrokerNet))}`,
         `ഒറ്റയ്ക്ക് ട്രക്ക് (${best.nameMl}): ${formatINR(Math.round(best.soloNetPayout))}`,
         `*പങ്കിട്ട ട്രക്ക് (${best.nameMl}): ${formatINR(Math.round(best.pooledNetPayout))}*`,
-        `*കൂടുതൽ ലാഭം: +${formatINR(Math.round(best.gainVsBrokerPooled))}*`,
+        `*കൂടുതൽ ലാഭം: +${formatINR(Math.round(best.gainVsBrokerPooled))}*${sourceNote}`,
       ].join("\n"),
       quickReplies: [
         { id: "join", label: `ട്രക്കിൽ ചേരുക (${yieldKg} kg A)`, value: `${yieldKg} A` },
@@ -197,13 +232,13 @@ function formatBreakevenSummary(
     text: [
       `*${crop.name} (${formatNumber(yieldKg)} kg) Breakeven Report*`,
       `Total Cost: ${formatINR(totalCost)} -> *Floor ${formatINR(be.breakevenPerKg, 2)}/kg*`,
-      `Local Broker (${formatINR(crop.localBrokerRatePerKg)}/kg): ${lightWord}`,
-      `Farmer Share of Retail (${formatINR(crop.cityRetailRatePerKg)}/kg): *${formatNumber(be.farmerShareAtBrokerPct, 0)}%* (Dairy: 70%)`,
+      `Local Broker (${formatINR(brokerRate)}/kg): ${lightWord}`,
+      `Farmer Share of Retail (${formatINR(retailRate)}/kg): *${formatNumber(be.farmerShareAtBrokerPct, 0)}%* (Dairy: 70%)`,
       `----------------------------`,
       `Local Broker: ${formatINR(Math.round(pulse.localBrokerNet))}`,
       `Solo Haul (${best.name}): ${formatINR(Math.round(best.soloNetPayout))}`,
       `*Pooled Truck (${best.name}): ${formatINR(Math.round(best.pooledNetPayout))}*`,
-      `*Extra Profit: +${formatINR(Math.round(best.gainVsBrokerPooled))}*`,
+      `*Extra Profit: +${formatINR(Math.round(best.gainVsBrokerPooled))}*${sourceNote}`,
     ].join("\n"),
     quickReplies: [
       { id: "join", label: `Join Truck (${yieldKg} kg A)`, value: `${yieldKg} A` },
@@ -213,16 +248,25 @@ function formatBreakevenSummary(
   };
 }
 
-function formatRatesSummary(cropId: CropId, lang: Language): WhatsAppBotReply {
+function formatRatesSummary(
+  cropId: CropId,
+  lang: Language,
+  ctx?: EngineContext
+): WhatsAppBotReply {
   const crop = CROP_PRESETS[cropId];
-  const pool = getPoolState();
+  const pool = ctx?.poolState ?? getPoolState();
+  const snap = ctx?.marketSnapshot?.cropId === cropId ? ctx.marketSnapshot : undefined;
+  const mandis = snap ? snap.mandis : crop.mandis;
+  const brokerRate = snap ? snap.localBrokerRatePerKg : crop.localBrokerRatePerKg;
+  const retailRate = snap ? snap.cityRetailRatePerKg : crop.cityRetailRatePerKg;
+
   const pulse = evaluateMarketPulse({
     cropId,
     yieldKg: crop.defaultYieldKg,
     grade: "A",
-    localBrokerRatePerKg: crop.localBrokerRatePerKg,
-    cityRetailRatePerKg: crop.cityRetailRatePerKg,
-    mandis: crop.mandis,
+    localBrokerRatePerKg: brokerRate,
+    cityRetailRatePerKg: retailRate,
+    mandis,
     pooledFreightPerKg: pool.result.pooledFreightPerKg || 1.39,
   });
 
@@ -231,6 +275,11 @@ function formatRatesSummary(cropId: CropId, lang: Language): WhatsAppBotReply {
       ? `- ${m.nameMl} (${m.distanceKm} km): ${formatINR(m.ratePerKg)}/kg · നെറ്റ് ${formatINR(Math.round(m.pooledNetPayout))}`
       : `- ${m.name} (${m.distanceKm} km): ${formatINR(m.ratePerKg)}/kg · Pooled net ${formatINR(Math.round(m.pooledNetPayout))}`
   );
+  const attribution = snap
+    ? snap.sourceLabel
+    : lang === "ml"
+      ? "സൂചക APMC/VFPCK നിരക്കുകൾ"
+      : "Indicative APMC/VFPCK reference rates";
 
   if (lang === "ml") {
     return {
@@ -238,12 +287,12 @@ function formatRatesSummary(cropId: CropId, lang: Language): WhatsAppBotReply {
       channelHint: "rates",
       text: [
         `*ഇന്നത്തെ ${crop.nameMl} നിരക്കുകൾ (${crop.defaultYieldKg} kg)*`,
-        `ലോക്കൽ ബ്രോക്കർ: ${formatINR(crop.localBrokerRatePerKg)}/kg | സിറ്റി റീട്ടെയിൽ: ${formatINR(crop.cityRetailRatePerKg)}/kg`,
+        `ലോക്കൽ ബ്രോക്കർ: ${formatINR(brokerRate)}/kg | സിറ്റി റീട്ടെയിൽ: ${formatINR(retailRate)}/kg`,
         `----------------------------`,
         ...rows,
         `----------------------------`,
         `*മികച്ചത്: ${pulse.netBestMandi.nameMl}* (+${formatINR(Math.round(pulse.bestGainVsBroker))})`,
-        `സൂചക APMC/VFPCK നിരക്കുകൾ`,
+        attribution,
       ].join("\n"),
       quickReplies: [
         { id: "join", label: "2. ട്രക്കിൽ ചേരുക", value: "2" },
@@ -258,12 +307,12 @@ function formatRatesSummary(cropId: CropId, lang: Language): WhatsAppBotReply {
     channelHint: "rates",
     text: [
       `*Today's ${crop.name} Rates (${crop.defaultYieldKg} kg lot)*`,
-      `Local Broker: ${formatINR(crop.localBrokerRatePerKg)}/kg | City Retail: ${formatINR(crop.cityRetailRatePerKg)}/kg`,
+      `Local Broker: ${formatINR(brokerRate)}/kg | City Retail: ${formatINR(retailRate)}/kg`,
       `----------------------------`,
       ...rows,
       `----------------------------`,
       `*Net Best: ${pulse.netBestMandi.name}* (+${formatINR(Math.round(pulse.bestGainVsBroker))} vs broker)`,
-      `Indicative APMC/VFPCK reference rates`,
+      attribution,
     ].join("\n"),
     quickReplies: [
       { id: "join", label: "2. Join Truck Pool", value: "2" },
@@ -273,35 +322,18 @@ function formatRatesSummary(cropId: CropId, lang: Language): WhatsAppBotReply {
   };
 }
 
-function joinPoolAndReply(
-  phone: string,
-  weightKg: number,
-  grade: QualityGrade,
-  name: string,
+function buildJoinReplyFromState(
+  updated: { config: TruckPoolConfig; result: TruckPoolResult; addedId: string },
   lang: Language
 ): WhatsAppBotReply {
-  const safeWeight = Math.max(10, Math.round(weightKg));
-  const updated = addFarmerToPool({
-    name,
-    phone: phone || "+91 98470 99001",
-    village: "Kuttippuram",
-    weightKg: safeWeight,
-    grade,
-    channel: "whatsapp",
-  });
-
   const slip = updated.result.slips.find((s) => s.entryId === updated.addedId);
-  const slipText = slip
-    ? formatWhatsAppPayoutSlip(slip, updated.config, lang)
-    : "";
+  const slipText = slip ? formatWhatsAppPayoutSlip(slip, updated.config, lang) : "";
 
   const overflowNote = updated.result.isOverCapacity
     ? lang === "ml"
       ? `\n\nശ്രദ്ധിക്കുക: ട്രക്ക് ശേഷി കവിഞ്ഞു (+${formatNumber(updated.result.overflowKg)} kg). കൃഷിഭവൻ ട്രക്ക് #2 ക്രമീകരിക്കും.`
       : `\n\nNote: Truck #1 is over capacity (+${formatNumber(updated.result.overflowKg)} kg). Krishi Bhavan will allocate overflow to Truck #2.`
     : "";
-
-  setBotSession(phone, { language: lang, flow: "idle" });
 
   return {
     language: lang,
@@ -321,7 +353,41 @@ function joinPoolAndReply(
   };
 }
 
-function runSampleAudit(lang: Language): WhatsAppBotReply {
+function joinPoolAndReply(
+  phone: string,
+  weightKg: number,
+  grade: QualityGrade,
+  name: string,
+  lang: Language,
+  ctx?: EngineContext
+): InternalBotReply {
+  const safeWeight = Math.max(10, Math.round(weightKg));
+  setBotSession(phone, { language: lang, flow: "idle" });
+
+  if (ctx?.deferPoolMutation) {
+    return {
+      language: lang,
+      channelHint: "pool",
+      poolMutated: true,
+      text: "",
+      quickReplies: [],
+      pendingJoin: { weightKg: safeWeight, grade, name },
+    };
+  }
+
+  const updated = addFarmerToPool({
+    name,
+    phone: phone || "+91 98470 99001",
+    village: "Kuttippuram",
+    weightKg: safeWeight,
+    grade,
+    channel: "whatsapp",
+  });
+
+  return buildJoinReplyFromState(updated, lang);
+}
+
+function runSampleAudit(lang: Language): InternalBotReply {
   const input = BILL_AUDIT_PRESETS["unfair-broker"].input;
   const result = auditBuyerBill(input);
   const receipt = formatWhatsAppAuditReceipt(result, input, lang);
@@ -342,11 +408,10 @@ function runSampleAudit(lang: Language): WhatsAppBotReply {
 /**
  * 100% deterministic, tap-navigable bilingual WhatsApp bot engine.
  */
-export function processWhatsAppMessage(params: {
-  phone: string;
-  text: string;
-  language?: Language;
-}): WhatsAppBotReply {
+function processWhatsAppMessageInternal(
+  params: { phone: string; text: string; language?: Language },
+  ctx?: EngineContext
+): InternalBotReply {
   const phone = (params.phone || "demo-farmer").trim();
   const raw = (params.text || "").trim();
   const lower = raw.toLowerCase();
@@ -365,11 +430,11 @@ export function processWhatsAppMessage(params: {
   ) {
     const nextLang: Language = lower === "5" ? (session.language === "ml" ? "en" : "ml") : "ml";
     setBotSession(phone, { language: nextLang, flow: "idle" });
-    return buildMainMenu(nextLang);
+    return buildMainMenu(nextLang, ctx?.poolState);
   }
   if (lower === "en" || lower === "english") {
     setBotSession(phone, { language: "en", flow: "idle" });
-    return buildMainMenu("en");
+    return buildMainMenu("en", ctx?.poolState);
   }
 
   const lang = session.language;
@@ -380,7 +445,7 @@ export function processWhatsAppMessage(params: {
     ["0", "hi", "hello", "start", "menu", "help", "നമസ്കാരം", "ഹലോ", "മെനു"].includes(lower)
   ) {
     resetBotSession(phone);
-    return buildMainMenu(lang);
+    return buildMainMenu(lang, ctx?.poolState);
   }
 
   // Instant shortcuts only when idle (never intercept guided multi-step flows)
@@ -397,7 +462,7 @@ export function processWhatsAppMessage(params: {
       const weight = Number(joinShortcut[1]);
       if (weight > 0 && weight <= 10000) {
         const grade = joinShortcut[2].toUpperCase() as QualityGrade;
-        return joinPoolAndReply(phone, weight, grade, "WhatsApp Farmer", lang);
+        return joinPoolAndReply(phone, weight, grade, "WhatsApp Farmer", lang, ctx);
       }
     }
 
@@ -417,7 +482,7 @@ export function processWhatsAppMessage(params: {
           crop.defaultCosts.other;
         const cost = beShortcut[3] ? Number(beShortcut[3]) : defaultCost;
         setBotSession(phone, { language: lang, flow: "idle" });
-        return formatBreakevenSummary(cropId, weight, cost, lang);
+        return formatBreakevenSummary(cropId, weight, cost, lang, ctx);
       }
     }
   }
@@ -501,7 +566,7 @@ export function processWhatsAppMessage(params: {
       const cropId = session.cropId ?? "tomato";
       const weightKg = session.weightKg ?? 400;
       setBotSession(phone, { language: lang, flow: "idle" });
-      return formatBreakevenSummary(cropId, weightKg, totalCost, lang);
+      return formatBreakevenSummary(cropId, weightKg, totalCost, lang, ctx);
     }
 
     case "rates_crop": {
@@ -514,7 +579,7 @@ export function processWhatsAppMessage(params: {
         };
       }
       setBotSession(phone, { language: lang, flow: "idle" });
-      return formatRatesSummary(cropId, lang);
+      return formatRatesSummary(cropId, lang, ctx);
     }
 
     case "pool_weight": {
@@ -576,7 +641,7 @@ export function processWhatsAppMessage(params: {
     case "pool_name": {
       const weightKg = session.weightKg ?? 400;
       const grade = session.grade ?? "A";
-      return joinPoolAndReply(phone, weightKg, grade, raw || "Village Farmer", lang);
+      return joinPoolAndReply(phone, weightKg, grade, raw || "Village Farmer", lang, ctx);
     }
 
     case "audit_weight": {
@@ -703,6 +768,7 @@ export function processWhatsAppMessage(params: {
         channelHint: "audit",
         slipText: receipt,
         text: receipt,
+        pendingAudit: ctx?.deferAuditSave ? input : undefined,
         quickReplies: [
           { id: "join", label: lang === "ml" ? "2. ട്രക്കിൽ ചേരുക" : "2. Join Truck Pool", value: "2" },
           { id: "menu", label: lang === "ml" ? "പ്രധാന മെനു" : "Main Menu", value: "0" },
@@ -728,7 +794,7 @@ export function processWhatsAppMessage(params: {
   }
 
   if (lower === "2" || lower.includes("pool") || lower.includes("truck") || lower.includes("join")) {
-    const { config, result } = getPoolState();
+    const { config, result } = ctx?.poolState ?? getPoolState();
     setBotSession(phone, { language: lang, flow: "pool_weight" });
     return {
       language: lang,
@@ -783,7 +849,18 @@ export function processWhatsAppMessage(params: {
   }
 
   // Fallback to helpful main menu
-  return buildMainMenu(lang);
+  return buildMainMenu(lang, ctx?.poolState);
+}
+
+/**
+ * 100% deterministic, tap-navigable bilingual WhatsApp bot engine (sync, unit-test friendly).
+ */
+export function processWhatsAppMessage(params: {
+  phone: string;
+  text: string;
+  language?: Language;
+}): WhatsAppBotReply {
+  return processWhatsAppMessageInternal(params);
 }
 
 export function escapeXml(str: string): string {
@@ -800,69 +877,79 @@ export function buildTwiMLResponse(message: string): string {
 }
 
 /**
- * Async wrapper that persists WhatsApp sessions and truck-pool joins
- * to Supabase PostgreSQL when configured (falls back cleanly to memory demo store).
+ * Async wrapper that loads live Supabase pool state + live Kerala VFPCK rates,
+ * persists WhatsApp sessions, executes pool joins once (zero double-mutation),
+ * and logs completed buyer bill audits to the Krishi Bhavan database.
  */
 export async function processWhatsAppMessageAsync(params: {
   phone: string;
   text: string;
   language?: Language;
 }): Promise<WhatsAppBotReply> {
-  const sessionBefore = await getBotSessionAsync(params.phone);
+  const [sessionBefore, poolState] = await Promise.all([
+    getBotSessionAsync(params.phone),
+    getPoolStateAsync(),
+  ]);
   setBotSession(params.phone, sessionBefore);
 
-  const reply = processWhatsAppMessage(params);
+  // Detect if this turn needs live Kerala VFPCK mandi rates
+  const lower = (params.text || "").trim().toLowerCase();
+  let marketSnapshot: CropMarketSnapshot | undefined;
+  let cropForLive: CropId | null = null;
 
-  if (reply.poolMutated) {
-    const raw = params.text.trim();
-    const joinShortcut = raw.toLowerCase().match(/^(\d{2,5})\s*(?:kg)?\s*([ab])$/i);
-    if (joinShortcut) {
-      const weight = Number(joinShortcut[1]);
-      const grade = joinShortcut[2].toUpperCase() as QualityGrade;
-      const updated = await addLotToPoolAsync({
-        name: "WhatsApp Farmer",
-        phone: params.phone,
-        village: "Kuttippuram",
-        weightKg: weight,
-        grade,
-        channel: "whatsapp",
-      });
-      const slip = updated.result.slips.find((s) => s.entryId === updated.addedId);
-      const slipText = slip
-        ? formatWhatsAppPayoutSlip(slip, updated.config, reply.language)
-        : reply.slipText;
-      await setBotSessionAsync(params.phone, { language: reply.language, flow: "idle" });
-      return {
-        ...reply,
-        slipText,
-        text: slipText
-          ? reply.language === "ml"
-            ? `*നിങ്ങൾ കൃഷിഭവൻ ട്രക്കിൽ ചേർന്നു!*\nപുതിയ ലോഡ്: ${formatNumber(updated.result.totalWeightKg)} kg · വാടക: ${formatINR(updated.result.pooledFreightPerKg, 2)}/kg\n\n${slipText}`
-            : `*Added to Krishi Bhavan Shared Truck!*\nLive Load: ${formatNumber(updated.result.totalWeightKg)} kg · Freight: ${formatINR(updated.result.pooledFreightPerKg, 2)}/kg\n\n${slipText}`
-          : reply.text,
-      };
-    } else if (sessionBefore.flow === "pool_name") {
-      const updated = await addLotToPoolAsync({
-        name: raw || "WhatsApp Farmer",
-        phone: params.phone,
-        village: "Kuttippuram",
-        weightKg: sessionBefore.weightKg ?? 400,
-        grade: sessionBefore.grade ?? "A",
-        channel: "whatsapp",
-      });
-      const slip = updated.result.slips.find((s) => s.entryId === updated.addedId);
-      if (slip) {
-        reply.slipText = formatWhatsAppPayoutSlip(slip, updated.config, reply.language);
-      }
-    }
-  } else {
-    // Sync latest menu pool count when Supabase is active
-    const pool = await getPoolStateAsync();
-    if (reply.channelHint === "menu" && pool.storageMode === "supabase") {
-      setBotSession(params.phone, getBotSession(params.phone));
+  if (sessionBefore.flow === "rates_crop") {
+    cropForLive = parseCrop(params.text);
+  } else if (sessionBefore.flow === "breakeven_cost") {
+    cropForLive = sessionBefore.cropId ?? "tomato";
+  } else if (sessionBefore.flow === "idle") {
+    const beShortcut = lower.match(
+      /^(tomato|onion|potato|banana|paddy)\s+(\d{1,5})(?:\s+(\d{1,7}))?$/i
+    );
+    if (beShortcut) {
+      cropForLive = beShortcut[1].toLowerCase() as CropId;
     }
   }
 
+  if (cropForLive) {
+    marketSnapshot = await getLiveMarketSnapshot(cropForLive).catch(() => undefined);
+  }
+
+  const rawReply = processWhatsAppMessageInternal(params, {
+    poolState,
+    marketSnapshot,
+    deferPoolMutation: true,
+    deferAuditSave: true,
+  });
+
+  let finalReply: WhatsAppBotReply = {
+    text: rawReply.text,
+    language: rawReply.language,
+    quickReplies: rawReply.quickReplies,
+    slipText: rawReply.slipText,
+    poolMutated: rawReply.poolMutated,
+    channelHint: rawReply.channelHint,
+  };
+
+  if (rawReply.pendingJoin) {
+    const updated = await addLotToPoolAsync({
+      name: rawReply.pendingJoin.name,
+      phone: params.phone,
+      village: "Kuttippuram",
+      weightKg: rawReply.pendingJoin.weightKg,
+      grade: rawReply.pendingJoin.grade,
+      channel: "whatsapp",
+    });
+    finalReply = buildJoinReplyFromState(updated, rawReply.language);
+  }
+
+  if (rawReply.pendingAudit) {
+    await saveBillAuditAsync({
+      ...rawReply.pendingAudit,
+      farmerName: "WhatsApp Farmer",
+      channel: "whatsapp",
+    }).catch(() => undefined);
+  }
+
   await setBotSessionAsync(params.phone, getBotSession(params.phone));
-  return reply;
+  return finalReply;
 }

@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
+import { CROP_ORDER } from "@/constants/crops-and-mandis";
 import {
   addBidAsync,
   addLotToPoolAsync,
+  assignFarmerToPoolAsync,
   getPoolStateAsync,
   removeLotFromPoolAsync,
   resetPoolAsync,
@@ -10,7 +12,7 @@ import {
   updatePoolAsync,
 } from "@/lib/db/repository";
 import { maskPhone } from "@/lib/db/supabase";
-import type { FarmerChannel, QualityGrade } from "@/types/harvestpool";
+import type { CropId, FarmerChannel, QualityGrade } from "@/types/harvestpool";
 
 function boundedPositive(value: unknown, min: number, max: number): number | null {
   const num = Number(value);
@@ -60,12 +62,29 @@ export async function POST(request: Request) {
           f.channel === "krishibhavan-walkin" ? "krishibhavan-walkin" : "whatsapp";
         const state = await addLotToPoolAsync({
           name: cleanStr(f.name, "Village Farmer", 60),
-          phone: maskPhone(cleanStr(f.phone, "+91 98470 00000", 24)),
+          phone: cleanStr(f.phone, "+91 98470 00000", 24),
           village: cleanStr(f.village, "Kuttippuram", 50),
           weightKg,
           grade,
           channel,
         });
+        return NextResponse.json(state);
+      }
+
+      case "assign_farmer": {
+        const farmerId = cleanStr(body.farmerId, "", 60);
+        const weightKg = boundedPositive(body.weightKg, 1, 10000);
+        if (!farmerId || weightKg === null) {
+          return NextResponse.json(
+            { error: "farmerId and weightKg (1–10,000) are required" },
+            { status: 400 }
+          );
+        }
+        const grade: QualityGrade = body.grade === "B" ? "B" : "A";
+        const state = await assignFarmerToPoolAsync(farmerId, weightKg, grade);
+        if (!state) {
+          return NextResponse.json({ error: "Farmer not found" }, { status: 404 });
+        }
         return NextResponse.json(state);
       }
 
@@ -145,6 +164,9 @@ export async function POST(request: Request) {
       case "update": {
         const patch = (body.patch ?? {}) as Record<string, unknown>;
         const nextPatch: Parameters<typeof updatePoolAsync>[0] = {};
+        if (typeof patch.cropId === "string" && CROP_ORDER.includes(patch.cropId as CropId)) {
+          nextPatch.cropId = patch.cropId as CropId;
+        }
         if (typeof patch.targetMandiName === "string") {
           nextPatch.targetMandiName = cleanStr(patch.targetMandiName, "Ernakulam Market", 60);
         }
@@ -170,6 +192,11 @@ export async function POST(request: Request) {
           const v = boundedPositive(patch.localBrokerRatePerKg, 1, 1000);
           if (v === null) return NextResponse.json({ error: "Invalid localBrokerRatePerKg" }, { status: 400 });
           nextPatch.localBrokerRatePerKg = v;
+        }
+        if (patch.cityRetailRatePerKg !== undefined) {
+          const v = boundedPositive(patch.cityRetailRatePerKg, 1, 1000);
+          if (v === null) return NextResponse.json({ error: "Invalid cityRetailRatePerKg" }, { status: 400 });
+          nextPatch.cityRetailRatePerKg = v;
         }
         if (patch.apmcFeePct !== undefined) {
           const v = boundedPositive(patch.apmcFeePct, 0, 25);

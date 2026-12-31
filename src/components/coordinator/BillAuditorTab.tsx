@@ -1,22 +1,41 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, CheckCircle2, Copy, ExternalLink } from "lucide-react";
+import { AlertTriangle, Check, CheckCircle2, Copy, ExternalLink, Save } from "lucide-react";
 import { APMC_RULES, BILL_AUDIT_PRESETS } from "@/constants/apmc-rules";
-import { formatINR } from "@/constants/translations";
+import { formatINR, formatNumber } from "@/constants/translations";
 import { auditBuyerBill, formatWhatsAppAuditReceipt } from "@/lib/finance/auditor";
 import { buildWhatsAppShareUrl } from "@/lib/whatsapp/share";
-import type { BillAuditInput, Language } from "@/types/harvestpool";
+import type {
+  BillAuditInput,
+  BillAuditRecord,
+  BillAuditSummary,
+  FarmerChannel,
+  Language,
+} from "@/types/harvestpool";
 
 interface BillAuditorTabProps {
   lang: Language;
+  audits: BillAuditRecord[];
+  auditSummary: BillAuditSummary;
+  onSaveAudit: (
+    input: BillAuditInput & { farmerName?: string; channel?: FarmerChannel }
+  ) => Promise<boolean>;
 }
 
-export function BillAuditorTab({ lang }: BillAuditorTabProps) {
+export function BillAuditorTab({
+  lang,
+  audits,
+  auditSummary,
+  onSaveAudit,
+}: BillAuditorTabProps) {
   const isMl = lang === "ml";
   const [input, setInput] = useState<BillAuditInput>(
     BILL_AUDIT_PRESETS["unfair-broker"].input
   );
+  const [farmerName, setFarmerName] = useState("Ramesh Nair");
+  const [saving, setSaving] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
   const [showCapEdit, setShowCapEdit] = useState(false);
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
@@ -55,8 +74,27 @@ export function BillAuditorTab({ lang }: BillAuditorTabProps) {
     copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
   };
 
+  const handleSaveToLog = async () => {
+    setSaving(true);
+    setSavedNotice(false);
+    const ok = await onSaveAudit({
+      ...input,
+      farmerName: farmerName.trim() || "Village Farmer",
+      channel: "krishibhavan-walkin",
+    });
+    setSaving(false);
+    if (ok) {
+      setSavedNotice(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => setSavedNotice(false), 2500);
+    }
+  };
+
   return (
-    <div className="no-print grid grid-cols-1 lg:grid-cols-[380px_minmax(0,1fr)] gap-6 items-start">
+    <div className="no-print space-y-6">
+    <div className="grid grid-cols-1 lg:grid-cols-[380px_minmax(0,1fr)] gap-6 items-start">
       {/* Left: 5 Slip Inputs + 2 Sample Presets */}
       <section className="bg-white border border-[#E5E0D5] rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap gap-2">
@@ -75,6 +113,17 @@ export function BillAuditorTab({ lang }: BillAuditorTabProps) {
             {isMl ? "ന്യായമായ ഉദാഹരണം" : "Try Fair Sample"}
           </button>
         </div>
+
+        <label className="block text-xs font-medium text-[#57534E]">
+          {isMl ? "കർഷകന്റെ പേര് (രേഖയ്ക്കായി)" : "Farmer name (for Krishi Bhavan log)"}
+          <input
+            type="text"
+            value={farmerName}
+            onChange={(e) => setFarmerName(e.target.value)}
+            placeholder="Ramesh Nair"
+            className="mt-1 w-full min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17]"
+          />
+        </label>
 
         <div className="grid grid-cols-2 gap-3">
           <label className="block text-xs font-medium text-[#57534E]">
@@ -152,7 +201,7 @@ export function BillAuditorTab({ lang }: BillAuditorTabProps) {
           </label>
         </div>
 
-        <div className="pt-1">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <button
             type="button"
             onClick={() => setShowCapEdit((prev) => !prev)}
@@ -162,25 +211,44 @@ export function BillAuditorTab({ lang }: BillAuditorTabProps) {
               ? `APMC/VFPCK പരിധി: ${input.commissionCapPct ?? APMC_RULES.MAX_COMMISSION_PCT}% (മാറ്റുക)`
               : `Regulated commission cap: ${input.commissionCapPct ?? APMC_RULES.MAX_COMMISSION_PCT}% (edit)`}
           </button>
-          {showCapEdit ? (
-            <input
-              type="number"
-              inputMode="decimal"
-              min={0}
-              max={25}
-              step={0.5}
-              aria-label="Commission cap percentage"
-              value={input.commissionCapPct ?? APMC_RULES.MAX_COMMISSION_PCT}
-              onChange={(e) =>
-                setInput((p) => ({
-                  ...p,
-                  commissionCapPct: Math.max(0, Math.min(25, Number(e.target.value) || 0)),
-                }))
-              }
-              className="mt-2 w-28 min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
-            />
-          ) : null}
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void handleSaveToLog()}
+            className="inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-[36px] px-3.5 rounded-lg bg-[#14532D] text-white text-xs font-medium active:scale-[0.98] disabled:opacity-60 cursor-pointer"
+          >
+            {savedNotice ? <Check className="h-3.5 w-3.5" /> : <Save className="h-3.5 w-3.5" />}
+            {savedNotice
+              ? isMl
+                ? "സേവ് ചെയ്തു"
+                : "Saved"
+              : saving
+                ? isMl
+                  ? "സേവ് ചെയ്യുന്നു..."
+                  : "Saving..."
+                : isMl
+                  ? "രേഖയിൽ സേവ് ചെയ്യുക"
+                  : "Save to Log"}
+          </button>
         </div>
+        {showCapEdit ? (
+          <input
+            type="number"
+            inputMode="decimal"
+            min={0}
+            max={25}
+            step={0.5}
+            aria-label="Commission cap percentage"
+            value={input.commissionCapPct ?? APMC_RULES.MAX_COMMISSION_PCT}
+            onChange={(e) =>
+              setInput((p) => ({
+                ...p,
+                commissionCapPct: Math.max(0, Math.min(25, Number(e.target.value) || 0)),
+              }))
+            }
+            className="mt-1 w-28 min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
+          />
+        ) : null}
       </section>
 
       {/* Right: Bold Verdict + 4 Check Lines + Share */}
@@ -266,6 +334,87 @@ export function BillAuditorTab({ lang }: BillAuditorTabProps) {
           ))}
         </div>
       </section>
+    </div>
+
+    {/* Persisted Krishi Bhavan & WhatsApp Audit Log */}
+    <section className="bg-white border border-[#E5E0D5] rounded-xl overflow-hidden">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3.5 sm:px-5 border-b border-[#E5E0D5]">
+        <div>
+          <h3 className="text-base font-semibold text-[#1A1A17]">
+            {isMl ? "പരിശോധിച്ച ബില്ലുകളുടെ രേഖ" : "Recent Audited Bills"}
+          </h3>
+          <p className="text-xs text-[#57534E]">
+            {isMl
+              ? "കൃഷിഭവൻ കൗണ്ടറിൽ നിന്നും WhatsApp ബോട്ടിൽ നിന്നും സേവ് ചെയ്ത ബില്ലുകൾ"
+              : "Logged from Krishi Bhavan counter & farmer WhatsApp bot submissions"}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
+          <span className="rounded-full bg-[#F2EFE8] px-2.5 py-1 font-medium text-[#1A1A17]">
+            {auditSummary.totalAudits} {isMl ? "ബില്ലുകൾ" : "audited"}
+          </span>
+          <span className="rounded-full bg-[#FEF2F2] px-2.5 py-1 font-medium text-[#991B1B]">
+            {auditSummary.overchargedCount} {isMl ? "ലംഘനങ്ങൾ" : "flagged"} ·{" "}
+            {formatINR(auditSummary.totalOverchargesFlaggedInr)}
+          </span>
+        </div>
+      </div>
+
+      <div className="overflow-x-auto overscroll-x-contain">
+        <table className="w-full text-left border-collapse">
+          <thead>
+            <tr className="border-b border-[#E5E0D5] bg-[#F8F6F1] text-xs font-medium text-[#57534E]">
+              <th className="px-4 py-2.5 sm:px-5">{isMl ? "കർഷകൻ" : "Farmer"}</th>
+              <th className="px-4 py-2.5">{isMl ? "ലോഡ്" : "Lot"}</th>
+              <th className="px-4 py-2.5">{isMl ? "നൽകിയത് / ന്യായമായത്" : "Paid vs Fair"}</th>
+              <th className="px-4 py-2.5 sm:px-5 text-right">{isMl ? "ഫലം" : "Verdict"}</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[#F2EFE8]">
+            {audits.length === 0 ? (
+              <tr>
+                <td colSpan={4} className="px-5 py-6 text-center text-sm text-[#57534E]">
+                  {isMl ? "ഇതുവരെ ബില്ലുകൾ സേവ് ചെയ്തിട്ടില്ല." : "No saved audits yet."}
+                </td>
+              </tr>
+            ) : (
+              audits.map((row) => (
+                <tr key={row.id} className="bg-white">
+                  <td className="px-4 py-3 sm:px-5">
+                    <div className="text-sm font-medium text-[#1A1A17]">{row.farmerName}</div>
+                    <div className="text-xs text-[#57534E]">
+                      {row.channel === "whatsapp" ? "WhatsApp" : isMl ? "നേരിട്ട്" : "Walk-in"}
+                    </div>
+                  </td>
+                  <td className="px-4 py-3 text-xs text-[#57534E] tabular-nums">
+                    {formatNumber(row.weightKg)} kg @ {formatINR(row.agreedRatePerKg)}/kg
+                  </td>
+                  <td className="px-4 py-3 text-xs tabular-nums">
+                    <span className="font-semibold text-[#1A1A17]">
+                      {formatINR(Math.round(row.actualSlipPayout))}
+                    </span>{" "}
+                    <span className="text-[#57534E]">
+                      / {formatINR(Math.round(row.expectedFairPayout))}
+                    </span>
+                  </td>
+                  <td className="px-4 py-3 sm:px-5 text-right tabular-nums">
+                    {row.verdict === "overcharged" ? (
+                      <span className="inline-flex items-center rounded-full bg-[#FEF2F2] px-2.5 py-0.5 text-xs font-semibold text-[#991B1B]">
+                        +{formatINR(Math.round(row.totalIllegalOvercharge))}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center rounded-full bg-[#ECFDF5] px-2.5 py-0.5 text-xs font-semibold text-[#14532D]">
+                        {isMl ? "ശരി" : "Clean"}
+                      </span>
+                    )}
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+    </section>
     </div>
   );
 }

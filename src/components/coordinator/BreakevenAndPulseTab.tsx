@@ -1,7 +1,7 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import { ArrowRight } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { ArrowRight, Check, RefreshCw, Truck } from "lucide-react";
 import {
   CROP_ORDER,
   CROP_PRESETS,
@@ -10,16 +10,32 @@ import {
 import { formatINR, formatNumber } from "@/constants/translations";
 import { calculateBreakeven } from "@/lib/finance/breakeven";
 import { evaluateMarketPulse } from "@/lib/finance/market-pulse";
-import type { CropId, Language, QualityGrade } from "@/types/harvestpool";
+import type {
+  CropId,
+  CropMarketSnapshot,
+  Language,
+  QualityGrade,
+} from "@/types/harvestpool";
 
 interface BreakevenAndPulseTabProps {
   lang: Language;
   pooledFreightPerKg: number;
+  onApplyMandiToPool: (payload: {
+    cropId: CropId;
+    mandiId?: string;
+    gradeARatePerKg?: number;
+    gradeBRatePerKg?: number;
+    localBrokerRatePerKg?: number;
+    cityRetailRatePerKg?: number;
+    targetMandiName?: string;
+    targetMandiNameMl?: string;
+  }) => Promise<CropMarketSnapshot | null>;
 }
 
 export function BreakevenAndPulseTab({
   lang,
   pooledFreightPerKg,
+  onApplyMandiToPool,
 }: BreakevenAndPulseTabProps) {
   const isMl = lang === "ml";
   const [cropId, setCropId] = useState<CropId>("tomato");
@@ -31,8 +47,36 @@ export function BreakevenAndPulseTab({
   const [other, setOther] = useState(1100);
   const [brokerRate, setBrokerRate] = useState(18);
   const [retailRate, setRetailRate] = useState(60);
+  const [marketSnapshot, setMarketSnapshot] = useState<CropMarketSnapshot | null>(null);
+  const [loadingRates, setLoadingRates] = useState(false);
+  const [appliedMandiId, setAppliedMandiId] = useState<string | null>(null);
 
   const crop = CROP_PRESETS[cropId];
+
+  const fetchMarketRates = useCallback(async (targetCrop: CropId, refresh = false) => {
+    setLoadingRates(true);
+    try {
+      const url = `/api/market-rates?crop=${encodeURIComponent(targetCrop)}${
+        refresh ? "&refresh=1" : ""
+      }`;
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const snap = (await res.json()) as CropMarketSnapshot;
+      setMarketSnapshot(snap);
+      if (snap.source === "vfpck-live" || snap.source === "supabase-cache" || snap.source === "supplyco-statutory") {
+        setBrokerRate(snap.localBrokerRatePerKg);
+        setRetailRate(snap.cityRetailRatePerKg);
+      }
+    } catch {
+      setMarketSnapshot(null);
+    } finally {
+      setLoadingRates(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchMarketRates(cropId, false);
+  }, [cropId, fetchMarketRates]);
 
   const handleSelectCrop = (nextId: CropId) => {
     const preset = CROP_PRESETS[nextId];
@@ -44,7 +88,22 @@ export function BreakevenAndPulseTab({
     setOther(preset.defaultCosts.other);
     setBrokerRate(preset.localBrokerRatePerKg);
     setRetailRate(preset.cityRetailRatePerKg);
+    setAppliedMandiId(null);
   };
+
+  const activeMandis =
+    marketSnapshot && marketSnapshot.cropId === cropId
+      ? marketSnapshot.mandis
+      : crop.mandis;
+
+  const bestMandiRate = useMemo(() => {
+    if (activeMandis.length === 0) {
+      return grade === "A" ? crop.bestMandiGradeARatePerKg : crop.bestMandiGradeBRatePerKg;
+    }
+    return Math.max(
+      ...activeMandis.map((m) => (grade === "A" ? m.gradeARatePerKg : m.gradeBRatePerKg))
+    );
+  }, [activeMandis, crop.bestMandiGradeARatePerKg, crop.bestMandiGradeBRatePerKg, grade]);
 
   const be = useMemo(
     () =>
@@ -56,11 +115,10 @@ export function BreakevenAndPulseTab({
         labor,
         other,
         localBrokerRatePerKg: brokerRate,
-        bestMandiRatePerKg:
-          grade === "A" ? crop.bestMandiGradeARatePerKg : crop.bestMandiGradeBRatePerKg,
+        bestMandiRatePerKg: bestMandiRate,
         cityRetailRatePerKg: retailRate,
       }),
-    [brokerRate, crop, cropId, fertilizer, grade, labor, other, retailRate, seeds, yieldKg]
+    [bestMandiRate, brokerRate, cropId, fertilizer, labor, other, retailRate, seeds, yieldKg]
   );
 
   const pulse = useMemo(
@@ -71,10 +129,10 @@ export function BreakevenAndPulseTab({
         grade,
         localBrokerRatePerKg: brokerRate,
         cityRetailRatePerKg: retailRate,
-        mandis: crop.mandis,
+        mandis: activeMandis,
         pooledFreightPerKg,
       }),
-    [brokerRate, crop.mandis, cropId, grade, pooledFreightPerKg, retailRate, yieldKg]
+    [activeMandis, brokerRate, cropId, grade, pooledFreightPerKg, retailRate, yieldKg]
   );
 
   const statusText =
@@ -263,8 +321,40 @@ export function BreakevenAndPulseTab({
           </div>
         </section>
 
-        {/* Clean 4-Mandi Table */}
+        {/* Clean Live Mandi Table */}
         <section className="bg-white border border-[#E5E0D5] rounded-xl overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 sm:px-5 border-b border-[#E5E0D5]">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold text-[#1A1A17]">
+                {isMl ? "സമീപത്തെ മണ്ഡി നിരക്കുകൾ" : "Nearby Mandi Comparison"}
+              </span>
+              {marketSnapshot ? (
+                <span
+                  className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                    marketSnapshot.source === "vfpck-live"
+                      ? "bg-[#ECFDF5] text-[#14532D]"
+                      : marketSnapshot.source === "supplyco-statutory"
+                        ? "bg-[#EFF6FF] text-[#1E40AF]"
+                        : "bg-[#F2EFE8] text-[#57534E]"
+                  }`}
+                >
+                  {marketSnapshot.sourceLabel}
+                </span>
+              ) : null}
+            </div>
+            <button
+              type="button"
+              disabled={loadingRates}
+              onClick={() => void fetchMarketRates(cropId, true)}
+              className="inline-flex items-center gap-1.5 min-h-[38px] sm:min-h-[32px] px-3 rounded-lg border border-[#D5CEC0] bg-white text-xs font-medium text-[#1A1A17] hover:bg-[#F2EFE8] active:scale-[0.98] disabled:opacity-60 cursor-pointer"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${loadingRates ? "animate-spin" : ""}`}
+                strokeWidth={1.75}
+              />
+              {isMl ? "പുതുക്കുക" : "Refresh Live"}
+            </button>
+          </div>
           <div className="overflow-x-auto overscroll-x-contain">
             <table className="w-full text-left border-collapse">
               <thead>
@@ -272,12 +362,15 @@ export function BreakevenAndPulseTab({
                   <th className="px-4 py-2.5 sm:px-5">{isMl ? "മണ്ഡി" : "Nearby Mandi"}</th>
                   <th className="px-4 py-2.5">{isMl ? "വില" : "Rate"}</th>
                   <th className="px-4 py-2.5">{isMl ? "പൂൾഡ് നെറ്റ്" : "Pooled Net"}</th>
-                  <th className="px-4 py-2.5 sm:px-5 text-right">{isMl ? "ലാഭം" : "vs Broker"}</th>
+                  <th className="px-4 py-2.5">{isMl ? "ലാഭം" : "vs Broker"}</th>
+                  <th className="px-4 py-2.5 sm:px-5 text-right">{isMl ? "ട്രക്ക്" : "Pool"}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#F2EFE8]">
                 {pulse.evaluations.map((m) => {
                   const isBest = m.id === pulse.netBestMandi.id;
+                  const rawMandi = activeMandis.find((x) => x.id === m.id);
+                  const isApplied = appliedMandiId === m.id;
                   return (
                     <tr key={m.id} className={isBest ? "bg-[#F4F8F4]" : "bg-white"}>
                       <td className="px-4 py-3 sm:px-5">
@@ -299,9 +392,45 @@ export function BreakevenAndPulseTab({
                       <td className="px-4 py-3 text-sm font-semibold text-[#1A1A17] tabular-nums">
                         {formatINR(Math.round(m.pooledNetPayout))}
                       </td>
-                      <td className="px-4 py-3 sm:px-5 text-right text-sm font-medium text-[#14532D] tabular-nums">
+                      <td className="px-4 py-3 text-sm font-medium text-[#14532D] tabular-nums">
                         {m.gainVsBrokerPooled >= 0 ? "+" : ""}
                         {formatINR(Math.round(m.gainVsBrokerPooled))}
+                      </td>
+                      <td className="px-4 py-3 sm:px-5 text-right">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await onApplyMandiToPool({
+                              cropId,
+                              mandiId: m.id,
+                              gradeARatePerKg: rawMandi?.gradeARatePerKg ?? m.ratePerKg,
+                              gradeBRatePerKg: rawMandi?.gradeBRatePerKg ?? Math.round(m.ratePerKg * 0.82),
+                              localBrokerRatePerKg: brokerRate,
+                              cityRetailRatePerKg: retailRate,
+                              targetMandiName: m.name,
+                              targetMandiNameMl: m.nameMl,
+                            });
+                            setAppliedMandiId(m.id);
+                          }}
+                          className={`inline-flex items-center gap-1 min-h-[36px] sm:min-h-[30px] px-2.5 rounded-lg text-xs font-medium active:scale-[0.98] cursor-pointer ${
+                            isApplied
+                              ? "bg-[#14532D] text-white"
+                              : "border border-[#D5CEC0] bg-white text-[#1A1A17] hover:bg-[#F2EFE8]"
+                          }`}
+                        >
+                          {isApplied ? (
+                            <Check className="h-3.5 w-3.5" strokeWidth={2} />
+                          ) : (
+                            <Truck className="h-3.5 w-3.5" strokeWidth={1.75} />
+                          )}
+                          {isApplied
+                            ? isMl
+                              ? "സെറ്റ്"
+                              : "Applied"
+                            : isMl
+                              ? "പൂളിൽ ഇടുക"
+                              : "Use"}
+                        </button>
                       </td>
                     </tr>
                   );

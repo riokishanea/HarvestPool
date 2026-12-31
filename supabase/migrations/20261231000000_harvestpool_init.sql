@@ -80,12 +80,58 @@ create table if not exists public.whatsapp_sessions (
   updated_at timestamptz not null default now()
 );
 
+-- 6. Cached Live Kerala Mandi Prices (VFPCK / Supplyco)
+create table if not exists public.mandi_prices (
+  id text primary key,
+  crop_id text not null
+    check (crop_id in ('tomato', 'onion', 'potato', 'banana', 'paddy')),
+  market_slug text not null,
+  market_name text not null,
+  market_name_ml text not null,
+  distance_km integer not null check (distance_km > 0),
+  grade_a_rate numeric(8,2) not null check (grade_a_rate > 0),
+  grade_b_rate numeric(8,2) not null check (grade_b_rate > 0),
+  retail_rate numeric(8,2) not null check (retail_rate > 0),
+  solo_truck_cost numeric(10,2) not null check (solo_truck_cost >= 0),
+  apmc_fee_pct numeric(5,2) not null default 2.00 check (apmc_fee_pct between 0 and 25),
+  source text not null default 'vfpck-live',
+  market_date text not null,
+  fetched_at timestamptz not null default now()
+);
+
+create index if not exists idx_mandi_prices_crop_id on public.mandi_prices (crop_id);
+
+-- 7. Audited Buyer Settlement Slips (Coordinator + WhatsApp Bot)
+create table if not exists public.bill_audits (
+  id bigint generated always as identity primary key,
+  farmer_name text not null default 'Village Farmer',
+  channel text not null default 'krishibhavan-walkin'
+    check (channel in ('whatsapp', 'krishibhavan-walkin')),
+  weight_kg numeric(10,2) not null check (weight_kg > 0),
+  agreed_rate_per_kg numeric(8,2) not null check (agreed_rate_per_kg > 0),
+  commission_charged numeric(10,2) not null default 0 check (commission_charged >= 0),
+  moisture_cut_kg numeric(10,2) not null default 0 check (moisture_cut_kg >= 0),
+  handling_fees_charged numeric(10,2) not null default 0 check (handling_fees_charged >= 0),
+  net_paid_by_buyer numeric(12,2),
+  commission_cap_pct numeric(5,2) not null default 2.00 check (commission_cap_pct between 0 and 25),
+  expected_fair_payout numeric(12,2) not null,
+  actual_slip_payout numeric(12,2) not null,
+  total_illegal_overcharge numeric(12,2) not null default 0,
+  verdict text not null check (verdict in ('clean', 'overcharged')),
+  flags jsonb not null default '[]'::jsonb,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_bill_audits_created_at on public.bill_audits (created_at desc);
+
 -- Enable Row Level Security on every exposed table (deny-by-default for anon/authenticated)
 alter table public.farmers enable row level security;
 alter table public.truck_pools enable row level security;
 alter table public.truck_bids enable row level security;
 alter table public.pool_entries enable row level security;
 alter table public.whatsapp_sessions enable row level security;
+alter table public.mandi_prices enable row level security;
+alter table public.bill_audits enable row level security;
 
 -- Revoke direct public Data API access; Next.js server uses SUPABASE_SECRET_KEY
 revoke all on table public.farmers from anon, authenticated;
@@ -93,6 +139,21 @@ revoke all on table public.truck_pools from anon, authenticated;
 revoke all on table public.truck_bids from anon, authenticated;
 revoke all on table public.pool_entries from anon, authenticated;
 revoke all on table public.whatsapp_sessions from anon, authenticated;
+revoke all on table public.mandi_prices from anon, authenticated;
+revoke all on table public.bill_audits from anon, authenticated;
+
+-- Explicit grants for server-only service_role (required on new Supabase projects with opt-in Data API grants)
+grant usage on schema public to service_role;
+grant select, insert, update, delete on table
+  public.farmers,
+  public.truck_pools,
+  public.truck_bids,
+  public.pool_entries,
+  public.whatsapp_sessions,
+  public.mandi_prices,
+  public.bill_audits
+to service_role;
+grant usage, select on all sequences in schema public to service_role;
 
 -- Idempotent Seed Data matching the verified 400 kg Tomato worked example:
 -- 2,515 kg total in winning ₹3,500 Eicher bid -> ₹1.39/kg freight
@@ -136,3 +197,30 @@ from (
 ) as v(entry_id, farmer_code, weight_kg, grade, joined_via)
 join public.farmers f on f.farmer_code = v.farmer_code
 on conflict (id) do nothing;
+
+-- Seed 2 canonical buyer bill audit records (idempotent, matches BILL_AUDIT_PRESETS exactly)
+insert into public.bill_audits (
+  farmer_name, channel, weight_kg, agreed_rate_per_kg, commission_charged,
+  moisture_cut_kg, handling_fees_charged, net_paid_by_buyer, commission_cap_pct,
+  expected_fair_payout, actual_slip_payout, total_illegal_overcharge, verdict, flags
+)
+select * from (
+  values
+    (
+      'Ramesh Nair', 'whatsapp', 400.00, 32.00, 1024.00,
+      25.00, 650.00, 9800.00, 2.00,
+      12216.00, 9800.00, 2416.00, 'overcharged',
+      '[{"id":"commission","title":"Commission Fee (Cap 2%)","titleMl":"കമ്മീഷൻ ഫീസ് (പരിധി 2%)","severity":"violation","chargedAmount":1024,"allowedAmount":256,"illegalOvercharge":768,"detail":"Charged 8.0% vs 2% regulated norm.","detailMl":"2% പരിധിക്കപ്പുറം 8.0% ഈടാക്കി."},{"id":"moisture","title":"Moisture / Weight Cut (Cap 1%)","titleMl":"ഈർപ്പം / ഭാരം കുറവ് (പരിധി 1%)","severity":"violation","chargedAmount":800,"allowedAmount":128,"illegalOvercharge":672,"detail":"25.0 kg cut vs max 4.0 kg allowed without lab test.","detailMl":"ലാബ് ടെസ്റ്റ് ഇല്ലാതെ 25.0 kg കുറച്ചു (പരമാവധി 4.0 kg)."},{"id":"handling","title":"Handling / Hamali Fees","titleMl":"ചുമട്ടുകൂലി / മറ്റ് ഫീസ്","severity":"violation","chargedAmount":650,"allowedAmount":200,"illegalOvercharge":450,"detail":"Inflated handling vs ₹0.50/kg benchmark (min ₹50).","detailMl":"സാധാരണ നിരക്കായ ₹0.50/kg-നേക്കാൾ കൂടുതൽ."},{"id":"arithmetic","title":"Slip Arithmetic Check","titleMl":"ബിൽ കണക്ക് പരിശോധന","severity":"violation","chargedAmount":9800,"allowedAmount":10326,"illegalOvercharge":526,"detail":"Paid ₹9,800 instead of slip arithmetic net ₹10,326.","detailMl":"ബിൽ പ്രകാരം ₹10,326 കിട്ടേണ്ടിടത്ത് ₹9,800 മാത്രമാണ് നൽകിയത്."}]'::jsonb
+    ),
+    (
+      'Lakshmi Devi', 'krishibhavan-walkin', 400.00, 32.00, 256.00,
+      3.00, 180.00, 12268.00, 2.00,
+      12216.00, 12268.00, 0.00, 'clean',
+      '[{"id":"commission","title":"Commission Fee (Cap 2%)","titleMl":"കമ്മീഷൻ ഫീസ് (പരിധി 2%)","severity":"ok","chargedAmount":256,"allowedAmount":256,"illegalOvercharge":0,"detail":"Within 2% APMC/VFPCK norm.","detailMl":"2% നിയമാനുസൃത പരിധിക്കുള്ളിലാണ്."},{"id":"moisture","title":"Moisture / Weight Cut (Cap 1%)","titleMl":"ഈർപ്പം / ഭാരം കുറവ് (പരിധി 1%)","severity":"ok","chargedAmount":96,"allowedAmount":128,"illegalOvercharge":0,"detail":"3.0 kg cut is within 1% allowance.","detailMl":"ഭാരം കുറവ് അനുവദനീയ പരിധിക്കുള്ളിലാണ്."},{"id":"handling","title":"Handling / Hamali Fees","titleMl":"ചുമട്ടുകൂലി / മറ്റ് ഫീസ്","severity":"ok","chargedAmount":180,"allowedAmount":200,"illegalOvercharge":0,"detail":"Within standard handling norm.","detailMl":"ചുമട്ടുകൂലി ന്യായമായ പരിധിയിലാണ്."},{"id":"arithmetic","title":"Slip Arithmetic Check","titleMl":"ബിൽ കണക്ക് പരിശോധന","severity":"ok","chargedAmount":12268,"allowedAmount":12268,"illegalOvercharge":0,"detail":"Buyer payout matches slip deductions accurately.","detailMl":"ബില്ലിലെ കണക്കും കിട്ടിയ തുകയും പൊരുത്തപ്പെടുന്നു."}]'::jsonb
+    )
+) as s(
+  farmer_name, channel, weight_kg, agreed_rate_per_kg, commission_charged,
+  moisture_cut_kg, handling_fees_charged, net_paid_by_buyer, commission_cap_pct,
+  expected_fair_payout, actual_slip_payout, total_illegal_overcharge, verdict, flags
+)
+where not exists (select 1 from public.bill_audits);

@@ -8,6 +8,7 @@ import {
   ExternalLink,
   Plus,
   Printer,
+  RefreshCw,
   RotateCcw,
   Send,
 } from "lucide-react";
@@ -19,6 +20,8 @@ import {
 } from "@/lib/finance/truck-pool";
 import { buildWhatsAppShareUrl } from "@/lib/whatsapp/share";
 import type {
+  CropId,
+  CropMarketSnapshot,
   Language,
   TruckBid,
   TruckPoolConfig,
@@ -31,6 +34,16 @@ interface TruckBiddingAndPoolTabProps {
   lang: Language;
   onSelectBid: (bidId: string) => Promise<void>;
   onAddBid: (bid: Omit<TruckBid, "id">) => Promise<void>;
+  onApplyLiveMarket: (payload: {
+    cropId: CropId;
+    mandiId?: string;
+    gradeARatePerKg?: number;
+    gradeBRatePerKg?: number;
+    localBrokerRatePerKg?: number;
+    cityRetailRatePerKg?: number;
+    targetMandiName?: string;
+    targetMandiNameMl?: string;
+  }) => Promise<CropMarketSnapshot | null>;
   onResetPool: () => Promise<void>;
 }
 
@@ -49,6 +62,7 @@ export function TruckBiddingAndPoolTab({
   lang,
   onSelectBid,
   onAddBid,
+  onApplyLiveMarket,
   onResetPool,
 }: TruckBiddingAndPoolTabProps) {
   const isMl = lang === "ml";
@@ -61,7 +75,30 @@ export function TruckBiddingAndPoolTab({
   const [confirmReset, setConfirmReset] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [activePrintSlipId, setActivePrintSlipId] = useState<string | null>(null);
+  const [syncingLive, setSyncingLive] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+
+  const handleSyncLiveVfpck = async () => {
+    setSyncingLive(true);
+    setSyncStatus(null);
+    const snap = await onApplyLiveMarket({
+      cropId: config.cropId,
+      mandiId: "ernakulam",
+    });
+    if (snap) {
+      setSyncStatus(
+        isMl
+          ? `അപ്ഡേറ്റ് ചെയ്തു: ${snap.sourceLabel}`
+          : `Synced: ${snap.sourceLabel}`
+      );
+    } else {
+      setSyncStatus(
+        isMl ? "ലൈവ് നിരക്ക് ലഭ്യമായില്ല" : "Could not sync live rate"
+      );
+    }
+    setSyncingLive(false);
+  };
 
   useEffect(() => {
     return () => {
@@ -134,6 +171,44 @@ export function TruckBiddingAndPoolTab({
 
   return (
     <div className="space-y-6">
+      {/* Active Pool Target & One-Click Live VFPCK Sync */}
+      <section className="no-print flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E5E0D5] bg-white px-4 py-3 sm:px-5">
+        <div className="space-y-0.5">
+          <div className="text-xs text-[#57534E]">
+            {isMl ? "സജീവ ട്രക്ക് പൂൾ & മണ്ഡി നിരക്ക്" : "Active Pool Target & Mandi Rates"}
+          </div>
+          <div className="text-sm font-semibold text-[#1A1A17] tabular-nums">
+            {isMl ? crop.nameMl : crop.name} →{" "}
+            {isMl ? config.targetMandiNameMl : config.targetMandiName}{" "}
+            <span className="font-normal text-[#57534E]">
+              · A {formatINR(config.gradeARatePerKg)}/kg · B {formatINR(config.gradeBRatePerKg)}/kg
+              · {isMl ? "ബ്രോക്കർ" : "Broker"} {formatINR(config.localBrokerRatePerKg)}/kg
+            </span>
+          </div>
+          {syncStatus ? (
+            <div className="text-xs font-medium text-[#14532D]">{syncStatus}</div>
+          ) : null}
+        </div>
+        <button
+          type="button"
+          disabled={syncingLive}
+          onClick={() => void handleSyncLiveVfpck()}
+          className="inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-[36px] px-3.5 rounded-lg border border-[#14532D] bg-[#F4F8F4] text-xs font-medium text-[#14532D] hover:bg-[#ECFDF5] active:scale-[0.98] disabled:opacity-60 cursor-pointer"
+        >
+          <RefreshCw
+            className={`h-3.5 w-3.5 ${syncingLive ? "animate-spin" : ""}`}
+            strokeWidth={1.75}
+          />
+          {syncingLive
+            ? isMl
+              ? "സിങ്ക് ചെയ്യുന്നു..."
+              : "Syncing..."
+            : isMl
+              ? "ലൈവ് VFPCK നിരക്ക്"
+              : "Sync Live VFPCK Rate"}
+        </button>
+      </section>
+
       {/* Slim capacity warning only when needed (no duplicate KPI card) */}
       {result.isOverCapacity ? (
         <div

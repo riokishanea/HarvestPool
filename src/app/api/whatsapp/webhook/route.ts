@@ -19,6 +19,14 @@ function verifyMetaSignature(rawBody: string, header: string | null, secret: str
   return safeEqual(header, expected);
 }
 
+function getPublicRequestUrl(request: Request): string {
+  const forwardedHost = request.headers.get("x-forwarded-host");
+  if (!forwardedHost) return request.url;
+  const proto = request.headers.get("x-forwarded-proto") || "https";
+  const parsed = new URL(request.url);
+  return `${proto}://${forwardedHost}${parsed.pathname}${parsed.search}`;
+}
+
 function verifyTwilioSignature(
   url: string,
   params: URLSearchParams,
@@ -76,7 +84,7 @@ export async function POST(request: Request) {
     const twilioToken = process.env.TWILIO_AUTH_TOKEN;
     if (twilioToken) {
       const sig = request.headers.get("x-twilio-signature");
-      if (!verifyTwilioSignature(request.url, form, sig, twilioToken)) {
+      if (!verifyTwilioSignature(getPublicRequestUrl(request), form, sig, twilioToken)) {
         return new Response("Invalid Twilio signature", { status: 403 });
       }
     }
@@ -139,20 +147,44 @@ export async function POST(request: Request) {
 
     const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
     const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
-    if (accessToken && phoneNumberId && appSecret) {
+    if (accessToken && phoneNumberId) {
       try {
+        const useInteractiveButtons =
+          reply.quickReplies.length >= 1 && reply.quickReplies.length <= 3;
+
+        const outboundPayload = useInteractiveButtons
+          ? {
+              messaging_product: "whatsapp",
+              to: rawFrom,
+              type: "interactive",
+              interactive: {
+                type: "button",
+                body: { text: reply.text.slice(0, 1024) },
+                action: {
+                  buttons: reply.quickReplies.map((qr) => ({
+                    type: "reply",
+                    reply: {
+                      id: qr.value.slice(0, 256),
+                      title: qr.label.slice(0, 20),
+                    },
+                  })),
+                },
+              },
+            }
+          : {
+              messaging_product: "whatsapp",
+              to: rawFrom,
+              type: "text",
+              text: { body: reply.text.slice(0, 4096) },
+            };
+
         await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${accessToken}`,
             "Content-Type": "application/json",
           },
-          body: JSON.stringify({
-            messaging_product: "whatsapp",
-            to: rawFrom,
-            type: "text",
-            text: { body: reply.text },
-          }),
+          body: JSON.stringify(outboundPayload),
         });
       } catch (err) {
         console.error("Meta Cloud API outbound send error:", err);

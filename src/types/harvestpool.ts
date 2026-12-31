@@ -183,6 +183,7 @@ export interface TruckPoolConfig {
 
 export interface FarmerPayoutSlip {
   entryId: string;
+  farmerId?: string;
   name: string;
   phone: string;
   village: string;
@@ -317,4 +318,56 @@ export interface BotSession {
   ratePerKg?: number;
   commissionCharged?: number;
   moistureCutKg?: number;
+}
+
+export type MarketDataSource =
+  | "vfpck-live"
+  | "supabase-cache"
+  | "supplyco-statutory"
+  | "offline-benchmark";
+
+export interface LiveMandiQuote extends MandiQuote {
+  wholesaleKerala?: number;
+  retailKerala?: number;
+  wholesaleOutOfState?: number;
+  retailOutOfState?: number;
+  retailRatePerKg: number;
+}
+
+export interface CropMarketSnapshot {
+  cropId: CropId;
+  source: MarketDataSource;
+  sourceLabel: string;
+  sourceUrl?: string;
+  marketDate: string;
+  fetchedAt: string;
+  localBrokerRatePerKg: number;
+  cityRetailRatePerKg: number;
+  mandis: LiveMandiQuote[];
+  totalMarketsParsed: number;
+}
+
+export interface BillAuditRecord {
+  id: string;
+  farmerName: string;
+  channel: FarmerChannel;
+  weightKg: number;
+  agreedRatePerKg: number;
+  commissionCharged: number;
+  moistureCutKg: number;
+  handlingFeesCharged: number;
+  netPaidByBuyer?: number;
+  commissionCapPct: number;
+  expectedFairPayout: number;
+  actualSlipPayout: number;
+  totalIllegalOvercharge: number;
+  verdict: "clean" | "overcharged";
+  flags: AuditFlag[];
+  createdAt: string;
+}
+
+export interface BillAuditSummary {
+  totalAudits: number;
+  overchargedCount: number;
+  totalOverchargesFlaggedInr: number;
 }
