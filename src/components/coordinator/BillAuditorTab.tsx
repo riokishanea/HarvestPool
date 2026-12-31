@@ -23,6 +23,11 @@ interface BillAuditorTabProps {
   ) => Promise<boolean>;
 }
 
+function parseNonNeg(raw: string): number {
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
 export function BillAuditorTab({
   lang,
   audits,
@@ -36,14 +41,19 @@ export function BillAuditorTab({
   const [farmerName, setFarmerName] = useState("Ramesh Nair");
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const [showCapEdit, setShowCapEdit] = useState(false);
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+      }
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
       }
     };
   }, []);
@@ -55,18 +65,25 @@ export function BillAuditorTab({
   );
 
   const handleCopy = async () => {
+    let ok = false;
     try {
       await navigator.clipboard.writeText(receiptText);
+      ok = true;
     } catch {
-      const area = document.createElement("textarea");
-      area.value = receiptText;
-      area.style.position = "fixed";
-      area.style.opacity = "0";
-      document.body.appendChild(area);
-      area.select();
-      document.execCommand("copy");
-      document.body.removeChild(area);
+      try {
+        const area = document.createElement("textarea");
+        area.value = receiptText;
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(area);
+      } catch {
+        ok = false;
+      }
     }
+    if (!ok) return;
     setCopied(true);
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
@@ -77,6 +94,7 @@ export function BillAuditorTab({
   const handleSaveToLog = async () => {
     setSaving(true);
     setSavedNotice(false);
+    setSaveError("");
     const ok = await onSaveAudit({
       ...input,
       farmerName: farmerName.trim() || "Village Farmer",
@@ -85,10 +103,16 @@ export function BillAuditorTab({
     setSaving(false);
     if (ok) {
       setSavedNotice(true);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
       }
-      copyTimerRef.current = window.setTimeout(() => setSavedNotice(false), 2500);
+      saveTimerRef.current = window.setTimeout(() => setSavedNotice(false), 2500);
+    } else {
+      setSaveError(
+        isMl
+          ? "ബിൽ സേവ് ചെയ്യാനായില്ല. വീണ്ടും ശ്രമിക്കുക."
+          : "Could not save audit. Please try again."
+      );
     }
   };
 
@@ -131,8 +155,10 @@ export function BillAuditorTab({
             <input
               type="number"
               inputMode="decimal"
+              min={0}
+              step="any"
               value={input.weightKg}
-              onChange={(e) => setInput((p) => ({ ...p, weightKg: Number(e.target.value) || 0 }))}
+              onChange={(e) => setInput((p) => ({ ...p, weightKg: parseNonNeg(e.target.value) }))}
               className="mt-1 w-full min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
             />
           </label>
@@ -141,9 +167,11 @@ export function BillAuditorTab({
             <input
               type="number"
               inputMode="decimal"
+              min={0}
+              step="any"
               value={input.agreedRatePerKg}
               onChange={(e) =>
-                setInput((p) => ({ ...p, agreedRatePerKg: Number(e.target.value) || 0 }))
+                setInput((p) => ({ ...p, agreedRatePerKg: parseNonNeg(e.target.value) }))
               }
               className="mt-1 w-full min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
             />
@@ -153,9 +181,11 @@ export function BillAuditorTab({
             <input
               type="number"
               inputMode="decimal"
+              min={0}
+              step="any"
               value={input.commissionCharged}
               onChange={(e) =>
-                setInput((p) => ({ ...p, commissionCharged: Number(e.target.value) || 0 }))
+                setInput((p) => ({ ...p, commissionCharged: parseNonNeg(e.target.value) }))
               }
               className="mt-1 w-full min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
             />
@@ -165,9 +195,11 @@ export function BillAuditorTab({
             <input
               type="number"
               inputMode="decimal"
+              min={0}
+              step="any"
               value={input.moistureCutKg}
               onChange={(e) =>
-                setInput((p) => ({ ...p, moistureCutKg: Number(e.target.value) || 0 }))
+                setInput((p) => ({ ...p, moistureCutKg: parseNonNeg(e.target.value) }))
               }
               className="mt-1 w-full min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
             />
@@ -177,9 +209,11 @@ export function BillAuditorTab({
             <input
               type="number"
               inputMode="decimal"
+              min={0}
+              step="any"
               value={input.handlingFeesCharged}
               onChange={(e) =>
-                setInput((p) => ({ ...p, handlingFeesCharged: Number(e.target.value) || 0 }))
+                setInput((p) => ({ ...p, handlingFeesCharged: parseNonNeg(e.target.value) }))
               }
               className="mt-1 w-full min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
             />
@@ -189,12 +223,18 @@ export function BillAuditorTab({
             <input
               type="number"
               inputMode="decimal"
+              min={0}
+              step="any"
               value={input.netPaidByBuyer ?? ""}
               onChange={(e) =>
-                setInput((p) => ({
-                  ...p,
-                  netPaidByBuyer: e.target.value === "" ? undefined : Number(e.target.value),
-                }))
+                setInput((p) => {
+                  if (e.target.value === "") return { ...p, netPaidByBuyer: undefined };
+                  const num = Number(e.target.value);
+                  return {
+                    ...p,
+                    netPaidByBuyer: Number.isFinite(num) ? Math.max(0, num) : undefined,
+                  };
+                })
               }
               className="mt-1 w-full min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
             />
@@ -204,6 +244,7 @@ export function BillAuditorTab({
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <button
             type="button"
+            aria-expanded={showCapEdit}
             onClick={() => setShowCapEdit((prev) => !prev)}
             className="text-xs font-medium text-[#57534E] hover:text-[#1A1A17] cursor-pointer"
           >
@@ -231,6 +272,11 @@ export function BillAuditorTab({
                   : "Save to Log"}
           </button>
         </div>
+        {saveError ? (
+          <p className="text-xs font-medium text-[#991B1B]" role="alert">
+            {saveError}
+          </p>
+        ) : null}
         {showCapEdit ? (
           <input
             type="number"
@@ -278,8 +324,8 @@ export function BillAuditorTab({
               </div>
               <div className="text-xs opacity-90 tabular-nums">
                 {isMl ? "ന്യായമായ തുക" : "Fair payout"}:{" "}
-                {formatINR(Math.round(result.expectedFairPayout))} ·{" "}
-                {isMl ? "നൽകിയത്" : "Paid"}: {formatINR(Math.round(result.actualSlipPayout))}
+                {formatINR(Math.round(result.expectedFairPayout) || 0)} ·{" "}
+                {isMl ? "നൽകിയത്" : "Paid"}: {formatINR(Math.round(result.actualSlipPayout) || 0)}
               </div>
             </div>
           </div>
@@ -389,12 +435,12 @@ export function BillAuditorTab({
                   <td className="px-4 py-3 text-xs text-[#57534E] tabular-nums">
                     {formatNumber(row.weightKg)} kg @ {formatINR(row.agreedRatePerKg)}/kg
                   </td>
-                  <td className="px-4 py-3 text-xs tabular-nums">
+                  <td className="px-4 py-3 text-xs tabular-nums whitespace-nowrap">
                     <span className="font-semibold text-[#1A1A17]">
-                      {formatINR(Math.round(row.actualSlipPayout))}
+                      {formatINR(Math.round(row.actualSlipPayout) || 0)}
                     </span>{" "}
                     <span className="text-[#57534E]">
-                      / {formatINR(Math.round(row.expectedFairPayout))}
+                      / {formatINR(Math.round(row.expectedFairPayout) || 0)}
                     </span>
                   </td>
                   <td className="px-4 py-3 sm:px-5 text-right tabular-nums">

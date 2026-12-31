@@ -1,5 +1,5 @@
 import { BILL_AUDIT_PRESETS } from "@/constants/apmc-rules";
-import { DEFAULT_TOMATO_POOL } from "@/constants/crops-and-mandis";
+import { CROP_PRESETS, DEFAULT_TOMATO_POOL } from "@/constants/crops-and-mandis";
 import { auditBuyerBill } from "@/lib/finance/auditor";
 import { calculateTruckPool } from "@/lib/finance/truck-pool";
 import { maskPhone } from "@/lib/db/supabase";
@@ -166,6 +166,19 @@ function buildSeededAudits(): BillAuditRecord[] {
   ];
 }
 
+const MAX_BOT_SESSIONS = 500;
+
+function nonNeg(value: number): number {
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function cloneAuditRecord(record: BillAuditRecord): BillAuditRecord {
+  return {
+    ...record,
+    flags: record.flags.map((f) => ({ ...f })),
+  };
+}
+
 function computeAuditSummary(audits: BillAuditRecord[]): BillAuditSummary {
   return {
     totalAudits: audits.length,
@@ -296,7 +309,9 @@ export function updateFarmerRecord(
   if (typeof patch.name === "string" && patch.name.trim()) farmer.name = patch.name.trim();
   if (typeof patch.village === "string" && patch.village.trim())
     farmer.village = patch.village.trim();
-  if (patch.primaryCrop) farmer.primaryCrop = patch.primaryCrop;
+  if (patch.primaryCrop && Object.hasOwn(CROP_PRESETS, patch.primaryCrop)) {
+    farmer.primaryCrop = patch.primaryCrop;
+  }
   if (typeof patch.landAcres === "number" && Number.isFinite(patch.landAcres) && patch.landAcres > 0) {
     farmer.landAcres = Math.round(patch.landAcres * 100) / 100;
   }
@@ -304,9 +319,9 @@ export function updateFarmerRecord(
     farmer.channel = patch.channel;
   }
 
-  // Keep matching active pool entry in sync
-  const entry = store.poolConfig.entries.find((e) => e.farmerId === id);
-  if (entry) {
+  // Keep all matching active pool entries in sync (matches Supabase update behavior)
+  for (const entry of store.poolConfig.entries) {
+    if (entry.farmerId !== id) continue;
     entry.name = farmer.name;
     entry.village = farmer.village;
     entry.channel = farmer.channel;
@@ -362,9 +377,12 @@ export function addFarmerToPool(input: {
   const id = `f-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const masked = maskPhone(input.phone);
 
-  const existingFarmer = store.farmers.find(
-    (f) => f.name.toLowerCase() === input.name.trim().toLowerCase() && f.phoneMasked === masked
-  );
+  const existingFarmer =
+    masked !== "Hidden"
+      ? store.farmers.find(
+          (f) => f.name.toLowerCase() === input.name.trim().toLowerCase() && f.phoneMasked === masked
+        )
+      : undefined;
   let farmerId = existingFarmer?.id;
 
   if (!farmerId) {
@@ -494,8 +512,41 @@ export function updatePoolConfig(
   >
 ): { config: TruckPoolConfig; result: TruckPoolResult } {
   const store = getStore();
-  Object.assign(store.poolConfig, patch);
-  const config = clonePoolConfig(store.poolConfig);
+  const target = store.poolConfig;
+  if (patch.cropId && Object.hasOwn(CROP_PRESETS, patch.cropId)) {
+    target.cropId = patch.cropId;
+  }
+  if (typeof patch.targetMandiName === "string" && patch.targetMandiName.trim()) {
+    target.targetMandiName = patch.targetMandiName.trim().slice(0, 60);
+  }
+  if (typeof patch.targetMandiNameMl === "string" && patch.targetMandiNameMl.trim()) {
+    target.targetMandiNameMl = patch.targetMandiNameMl.trim().slice(0, 80);
+  }
+  if (typeof patch.windowHours === "number" && Number.isFinite(patch.windowHours) && patch.windowHours > 0) {
+    target.windowHours = Math.round(patch.windowHours);
+  }
+  if (typeof patch.gradeARatePerKg === "number" && Number.isFinite(patch.gradeARatePerKg) && patch.gradeARatePerKg > 0) {
+    target.gradeARatePerKg = patch.gradeARatePerKg;
+  }
+  if (typeof patch.gradeBRatePerKg === "number" && Number.isFinite(patch.gradeBRatePerKg) && patch.gradeBRatePerKg > 0) {
+    target.gradeBRatePerKg = patch.gradeBRatePerKg;
+  }
+  if (typeof patch.localBrokerRatePerKg === "number" && Number.isFinite(patch.localBrokerRatePerKg) && patch.localBrokerRatePerKg > 0) {
+    target.localBrokerRatePerKg = patch.localBrokerRatePerKg;
+  }
+  if (typeof patch.cityRetailRatePerKg === "number" && Number.isFinite(patch.cityRetailRatePerKg) && patch.cityRetailRatePerKg > 0) {
+    target.cityRetailRatePerKg = patch.cityRetailRatePerKg;
+  }
+  if (typeof patch.apmcFeePct === "number" && Number.isFinite(patch.apmcFeePct) && patch.apmcFeePct >= 0) {
+    target.apmcFeePct = Math.min(100, patch.apmcFeePct);
+  }
+  if (typeof patch.truckHireCost === "number" && Number.isFinite(patch.truckHireCost) && patch.truckHireCost > 0) {
+    target.truckHireCost = Math.round(patch.truckHireCost);
+  }
+  if (typeof patch.truckCapacityKg === "number" && Number.isFinite(patch.truckCapacityKg) && patch.truckCapacityKg > 0) {
+    target.truckCapacityKg = Math.round(patch.truckCapacityKg);
+  }
+  const config = clonePoolConfig(target);
   return { config, result: calculateTruckPool(config) };
 }
 
@@ -530,7 +581,7 @@ export function listBillAudits(): {
   summary: BillAuditSummary;
 } {
   const store = getStore();
-  const audits = store.billAudits.map((a) => ({ ...a }));
+  const audits = store.billAudits.map(cloneAuditRecord);
   return { audits, summary: computeAuditSummary(audits) };
 }
 
@@ -548,24 +599,27 @@ export function saveBillAudit(
     id: `audit-${store.auditSeq++}`,
     farmerName: (input.farmerName || "Village Farmer").trim().slice(0, 60),
     channel: input.channel === "whatsapp" ? "whatsapp" : "krishibhavan-walkin",
-    weightKg: input.weightKg,
-    agreedRatePerKg: input.agreedRatePerKg,
-    commissionCharged: input.commissionCharged,
-    moistureCutKg: input.moistureCutKg,
-    handlingFeesCharged: input.handlingFeesCharged,
-    netPaidByBuyer: input.netPaidByBuyer,
+    weightKg: nonNeg(input.weightKg),
+    agreedRatePerKg: nonNeg(input.agreedRatePerKg),
+    commissionCharged: nonNeg(input.commissionCharged),
+    moistureCutKg: nonNeg(input.moistureCutKg),
+    handlingFeesCharged: nonNeg(input.handlingFeesCharged),
+    netPaidByBuyer:
+      typeof input.netPaidByBuyer === "number" && Number.isFinite(input.netPaidByBuyer)
+        ? nonNeg(input.netPaidByBuyer)
+        : undefined,
     commissionCapPct: result.commissionCapPct,
     expectedFairPayout: result.expectedFairPayout,
     actualSlipPayout: result.actualSlipPayout,
     totalIllegalOvercharge: result.totalIllegalOvercharge,
     verdict: result.verdict,
-    flags: result.flags,
+    flags: result.flags.map((f) => ({ ...f })),
     createdAt: new Date().toISOString(),
   };
 
   store.billAudits.unshift(audit);
-  const audits = store.billAudits.map((a) => ({ ...a }));
-  return { audit: { ...audit }, result, audits, summary: computeAuditSummary(audits) };
+  const audits = store.billAudits.map(cloneAuditRecord);
+  return { audit: cloneAuditRecord(audit), result, audits, summary: computeAuditSummary(audits) };
 }
 
 export function resetPoolState(): { config: TruckPoolConfig; result: TruckPoolResult } {
@@ -573,6 +627,7 @@ export function resetPoolState(): { config: TruckPoolConfig; result: TruckPoolRe
   store.farmers = DEFAULT_FARMER_RECORDS.map((f) => ({ ...f }));
   store.poolConfig = buildSeededPool();
   store.billAudits = buildSeededAudits();
+  store.sessions.clear();
   store.farmerSeq = 6;
   store.auditSeq = 3;
   const config = clonePoolConfig(store.poolConfig);
@@ -591,7 +646,12 @@ export function getBotSession(phone: string): BotSession {
 
 export function setBotSession(phone: string, session: BotSession): void {
   const store = getStore();
-  store.sessions.set((phone || "demo-farmer").trim(), { ...session });
+  const key = (phone || "demo-farmer").trim();
+  if (!store.sessions.has(key) && store.sessions.size >= MAX_BOT_SESSIONS) {
+    const oldestKey = store.sessions.keys().next().value;
+    if (oldestKey !== undefined) store.sessions.delete(oldestKey);
+  }
+  store.sessions.set(key, { ...session });
 }
 
 export function resetBotSession(phone: string): void {

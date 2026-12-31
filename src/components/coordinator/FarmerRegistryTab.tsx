@@ -29,20 +29,20 @@ interface FarmerRegistryTabProps {
     channel: FarmerChannel;
     weightKg?: number;
     grade?: QualityGrade;
-  }) => Promise<void>;
+  }) => Promise<boolean | void>;
   onUpdateFarmer: (
     id: string,
     patch: Partial<{
       weightKg: number;
       grade: QualityGrade;
     }>
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   onAssignFarmerToPool: (
     farmerId: string,
     weightKg: number,
     grade: QualityGrade
-  ) => Promise<void>;
-  onDeleteFarmer: (id: string) => Promise<void>;
+  ) => Promise<boolean | void>;
+  onDeleteFarmer: (id: string) => Promise<boolean | void>;
 }
 
 const EMPTY_FORM = {
@@ -72,9 +72,12 @@ export function FarmerRegistryTab({
   const [showAddForm, setShowAddForm] = useState(false);
   const [form, setForm] = useState(EMPTY_FORM);
   const [formError, setFormError] = useState("");
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [assigningId, setAssigningId] = useState<string | null>(null);
   const [assignWeight, setAssignWeight] = useState("300");
   const [assignGrade, setAssignGrade] = useState<QualityGrade>("A");
+  const [assignError, setAssignError] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Match active truck slip by farmerId first, falling back to name+phone
   const { slipByFarmerId, slipByFarmerName } = useMemo(() => {
@@ -103,35 +106,53 @@ export function FarmerRegistryTab({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     if (!form.name.trim()) {
       setFormError(isMl ? "കർഷകന്റെ പേര് നൽകുക." : "Enter farmer name.");
       return;
     }
     const landAcres = Number(form.landAcres);
-    if (!Number.isFinite(landAcres) || landAcres <= 0 || landAcres > 500) {
-      setFormError(isMl ? "ശരിയായ സ്ഥലം നൽകുക." : "Enter valid land area (0.1–500 ac).");
+    if (!Number.isFinite(landAcres) || landAcres < 0.1 || landAcres > 500) {
+      setFormError(isMl ? "ശരിയായ സ്ഥലം നൽകുക (0.1–500 ഏക്കർ)." : "Enter valid land area (0.1–500 ac).");
       return;
     }
     const rawWeight = form.weightKg.trim();
     const weightKg = rawWeight === "" ? undefined : Number(rawWeight);
-    if (weightKg !== undefined && (!Number.isFinite(weightKg) || weightKg <= 0 || weightKg > 10000)) {
-      setFormError(isMl ? "ശരിയായ ഭാരം നൽകുക." : "Enter valid weight (1–10,000 kg) or leave empty.");
+    if (weightKg !== undefined && (!Number.isFinite(weightKg) || weightKg < 10 || weightKg > 10000)) {
+      setFormError(
+        isMl
+          ? "ശരിയായ ഭാരം നൽകുക (10–10,000 kg) അല്ലെങ്കിൽ ഒഴിച്ചിടുക."
+          : "Enter valid weight (10–10,000 kg) or leave empty."
+      );
       return;
     }
 
-    await onCreateFarmer({
-      name: form.name.trim(),
-      phone: form.phone.trim() || "+91 98470 00000",
-      village: form.village.trim() || "Kuttippuram",
-      primaryCrop: form.primaryCrop,
-      landAcres,
-      channel: form.channel,
-      weightKg,
-      grade: form.grade,
-    });
-    setForm(EMPTY_FORM);
+    setIsSubmitting(true);
     setFormError("");
-    setShowAddForm(false);
+    try {
+      const ok = await onCreateFarmer({
+        name: form.name.trim(),
+        phone: form.phone.trim() || "+91 98470 00000",
+        village: form.village.trim() || "Kuttippuram",
+        primaryCrop: form.primaryCrop,
+        landAcres,
+        channel: form.channel,
+        weightKg,
+        grade: form.grade,
+      });
+      if (ok === false) {
+        setFormError(
+          isMl
+            ? "കർഷകനെ സേവ് ചെയ്യാനായില്ല. വീണ്ടും ശ്രമിക്കുക."
+            : "Could not save farmer. Please try again."
+        );
+        return;
+      }
+      setForm(EMPTY_FORM);
+      setShowAddForm(false);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -175,6 +196,7 @@ export function FarmerRegistryTab({
               <button
                 key={f.id}
                 type="button"
+                aria-pressed={channelFilter === f.id}
                 onClick={() => setChannelFilter(f.id)}
                 className={`min-h-[38px] sm:min-h-[32px] px-2.5 rounded-md text-xs font-medium active:scale-[0.98] cursor-pointer ${
                   channelFilter === f.id
@@ -189,7 +211,11 @@ export function FarmerRegistryTab({
 
           <button
             type="button"
-            onClick={() => setShowAddForm((prev) => !prev)}
+            aria-expanded={showAddForm}
+            onClick={() => {
+              setShowAddForm((prev) => !prev);
+              setFormError("");
+            }}
             className="inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-[38px] px-3.5 rounded-lg bg-[#14532D] text-white text-sm font-medium active:scale-[0.98] cursor-pointer"
           >
             <Plus className="h-4 w-4" strokeWidth={1.75} />
@@ -208,13 +234,18 @@ export function FarmerRegistryTab({
             <input
               type="text"
               placeholder={isMl ? "പേര് *" : "Farmer name *"}
+              aria-label={isMl ? "കർഷകന്റെ പേര്" : "Farmer name"}
               value={form.name}
-              onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))}
+              onChange={(e) => {
+                setForm((p) => ({ ...p, name: e.target.value }));
+                if (formError) setFormError("");
+              }}
               className="min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17]"
             />
             <input
               type="tel"
               placeholder={isMl ? "ഫോൺ നമ്പർ" : "Phone (stored masked)"}
+              aria-label={isMl ? "ഫോൺ നമ്പർ" : "Phone number"}
               value={form.phone}
               onChange={(e) => setForm((p) => ({ ...p, phone: e.target.value }))}
               className="min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17]"
@@ -222,6 +253,7 @@ export function FarmerRegistryTab({
             <input
               type="text"
               placeholder={isMl ? "ഗ്രാമം" : "Village"}
+              aria-label={isMl ? "ഗ്രാമം" : "Village"}
               value={form.village}
               onChange={(e) => setForm((p) => ({ ...p, village: e.target.value }))}
               className="min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17]"
@@ -241,10 +273,16 @@ export function FarmerRegistryTab({
             <input
               type="number"
               inputMode="decimal"
+              min="0.1"
+              max="500"
               step="0.1"
               placeholder={isMl ? "സ്ഥലം (ഏക്കർ)" : "Land (acres)"}
+              aria-label={isMl ? "സ്ഥലം (ഏക്കർ)" : "Land area in acres"}
               value={form.landAcres}
-              onChange={(e) => setForm((p) => ({ ...p, landAcres: e.target.value }))}
+              onChange={(e) => {
+                setForm((p) => ({ ...p, landAcres: e.target.value }));
+                if (formError) setFormError("");
+              }}
               className="min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
             />
             <select
@@ -263,9 +301,15 @@ export function FarmerRegistryTab({
             <input
               type="number"
               inputMode="numeric"
+              min="10"
+              max="10000"
               placeholder={isMl ? "ട്രക്ക് ഭാരം kg (ഓപ്ഷണൽ)" : "Truck lot kg (optional)"}
+              aria-label={isMl ? "ട്രക്ക് ഭാരം (kg)" : "Truck lot weight in kg"}
               value={form.weightKg}
-              onChange={(e) => setForm((p) => ({ ...p, weightKg: e.target.value }))}
+              onChange={(e) => {
+                setForm((p) => ({ ...p, weightKg: e.target.value }));
+                if (formError) setFormError("");
+              }}
               className="min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
             />
             <select
@@ -278,17 +322,31 @@ export function FarmerRegistryTab({
               <option value="B">{isMl ? "ഗ്രേഡ് B" : "Grade B"}</option>
             </select>
           </div>
-          {formError ? <p className="text-xs font-medium text-[#991B1B]">{formError}</p> : null}
+          {formError ? (
+            <p className="text-xs font-medium text-[#991B1B]" role="alert">
+              {formError}
+            </p>
+          ) : null}
           <div className="flex gap-2">
             <button
               type="submit"
-              className="min-h-[44px] sm:min-h-[38px] px-4 rounded-lg bg-[#14532D] text-white text-sm font-medium active:scale-[0.98] cursor-pointer"
+              disabled={isSubmitting}
+              className="min-h-[44px] sm:min-h-[38px] px-4 rounded-lg bg-[#14532D] text-white text-sm font-medium active:scale-[0.98] disabled:opacity-60 cursor-pointer"
             >
-              {isMl ? "സേവ്" : "Save to Farmer DB"}
+              {isSubmitting
+                ? isMl
+                  ? "സേവ് ചെയ്യുന്നു..."
+                  : "Saving..."
+                : isMl
+                  ? "സേവ്"
+                  : "Save to Farmer DB"}
             </button>
             <button
               type="button"
-              onClick={() => setShowAddForm(false)}
+              onClick={() => {
+                setShowAddForm(false);
+                setFormError("");
+              }}
               className="min-h-[44px] sm:min-h-[38px] px-4 rounded-lg bg-[#F2EFE8] text-[#1A1A17] text-sm font-medium active:scale-[0.98] cursor-pointer"
             >
               {isMl ? "റദ്ദാക്കുക" : "Cancel"}
@@ -344,30 +402,32 @@ export function FarmerRegistryTab({
                         <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs tabular-nums">
                           <button
                             type="button"
+                            disabled={slip.weightKg <= 10}
                             onClick={() =>
                               void onUpdateFarmer(farmer.id, {
-                                weightKg: Math.max(50, slip.weightKg - 50),
+                                weightKg: Math.max(10, slip.weightKg - 50),
                               })
                             }
                             aria-label={`Decrease weight for ${farmer.name}`}
-                            className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-[#F2EFE8] text-[#1A1A17] hover:bg-[#E5E0D5] active:scale-[0.98] cursor-pointer"
+                            className="inline-flex min-h-[36px] min-w-[36px] sm:min-h-[28px] sm:min-w-[28px] items-center justify-center rounded-md bg-[#F2EFE8] text-[#1A1A17] hover:bg-[#E5E0D5] active:scale-[0.98] disabled:opacity-40 cursor-pointer"
                           >
-                            <Minus className="h-3 w-3" />
+                            <Minus className="h-3 w-3" aria-hidden="true" />
                           </button>
                           <span className="min-w-[52px] text-center font-medium text-[#1A1A17]">
                             {formatNumber(slip.weightKg)} kg
                           </span>
                           <button
                             type="button"
+                            disabled={slip.weightKg >= 10000}
                             onClick={() =>
                               void onUpdateFarmer(farmer.id, {
                                 weightKg: Math.min(10000, slip.weightKg + 50),
                               })
                             }
                             aria-label={`Increase weight for ${farmer.name}`}
-                            className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-[#F2EFE8] text-[#1A1A17] hover:bg-[#E5E0D5] active:scale-[0.98] cursor-pointer"
+                            className="inline-flex min-h-[36px] min-w-[36px] sm:min-h-[28px] sm:min-w-[28px] items-center justify-center rounded-md bg-[#F2EFE8] text-[#1A1A17] hover:bg-[#E5E0D5] active:scale-[0.98] disabled:opacity-40 cursor-pointer"
                           >
-                            <Plus className="h-3 w-3" />
+                            <Plus className="h-3 w-3" aria-hidden="true" />
                           </button>
                           <button
                             type="button"
@@ -377,64 +437,99 @@ export function FarmerRegistryTab({
                               })
                             }
                             aria-label={`Toggle grade for ${farmer.name}`}
-                            className="min-h-[30px] sm:min-h-[26px] rounded-md bg-[#F2EFE8] px-2 font-medium text-[#14532D] hover:bg-[#E5E0D5] active:scale-[0.98] cursor-pointer"
+                            className="min-h-[36px] sm:min-h-[28px] rounded-md bg-[#F2EFE8] px-2 font-medium text-[#14532D] hover:bg-[#E5E0D5] active:scale-[0.98] cursor-pointer"
                           >
                             {isMl ? "ഗ്രേഡ്" : "Grade"} {slip.grade}
                           </button>
                         </div>
                       ) : isAssigning ? (
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                          <input
-                            type="number"
-                            inputMode="numeric"
-                            min={10}
-                            max={10000}
-                            value={assignWeight}
-                            onChange={(e) => setAssignWeight(e.target.value)}
-                            aria-label={`Weight kg for ${farmer.name}`}
-                            className="w-20 min-h-[36px] rounded-md border border-[#D5CEC0] bg-white px-2 text-sm tabular-nums"
-                          />
-                          <select
-                            value={assignGrade}
-                            onChange={(e) => setAssignGrade(e.target.value as QualityGrade)}
-                            aria-label={`Grade for ${farmer.name}`}
-                            className="min-h-[36px] rounded-md border border-[#D5CEC0] bg-white px-1.5 text-xs"
-                          >
-                            <option value="A">A</option>
-                            <option value="B">B</option>
-                          </select>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              const kg = Number(assignWeight);
-                              if (!Number.isFinite(kg) || kg < 1 || kg > 10000) return;
-                              await onAssignFarmerToPool(farmer.id, kg, assignGrade);
-                              setAssigningId(null);
-                            }}
-                            className="min-h-[36px] rounded-md bg-[#14532D] px-2.5 text-xs font-medium text-white cursor-pointer"
-                          >
-                            {isMl ? "ചേർക്കുക" : "Add"}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setAssigningId(null)}
-                            className="min-h-[36px] rounded-md bg-[#F2EFE8] px-2 text-xs text-[#57534E] cursor-pointer"
-                          >
-                            {isMl ? "വേണ്ട" : "Cancel"}
-                          </button>
+                        <div className="mt-1.5 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <input
+                              type="number"
+                              inputMode="numeric"
+                              min={10}
+                              max={10000}
+                              value={assignWeight}
+                              onChange={(e) => {
+                                setAssignWeight(e.target.value);
+                                if (assignError) setAssignError("");
+                              }}
+                              aria-label={`Weight kg for ${farmer.name}`}
+                              className="w-20 min-h-[36px] rounded-md border border-[#D5CEC0] bg-white px-2 text-sm tabular-nums"
+                            />
+                            <select
+                              value={assignGrade}
+                              onChange={(e) => setAssignGrade(e.target.value as QualityGrade)}
+                              aria-label={`Grade for ${farmer.name}`}
+                              className="min-h-[36px] rounded-md border border-[#D5CEC0] bg-white px-1.5 text-xs"
+                            >
+                              <option value="A">A</option>
+                              <option value="B">B</option>
+                            </select>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const kg = Number(assignWeight);
+                                if (!Number.isFinite(kg) || kg < 10 || kg > 10000) {
+                                  setAssignError(
+                                    isMl ? "10–10,000 kg നൽകുക" : "Enter 10–10,000 kg"
+                                  );
+                                  return;
+                                }
+                                setAssignError("");
+                                const ok = await onAssignFarmerToPool(farmer.id, kg, assignGrade);
+                                if (ok === false) {
+                                  setAssignError(
+                                    isMl ? "ചേർക്കാനായില്ല." : "Failed to add to truck."
+                                  );
+                                  return;
+                                }
+                                setAssigningId(null);
+                              }}
+                              className="min-h-[36px] rounded-md bg-[#14532D] px-2.5 text-xs font-medium text-white cursor-pointer"
+                            >
+                              {isMl ? "ചേർക്കുക" : "Add"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAssigningId(null);
+                                setAssignError("");
+                              }}
+                              className="min-h-[36px] rounded-md bg-[#F2EFE8] px-2 text-xs text-[#57534E] cursor-pointer"
+                            >
+                              {isMl ? "വേണ്ട" : "Cancel"}
+                            </button>
+                          </div>
+                          {assignError ? (
+                            <p className="text-[11px] font-medium text-[#991B1B]" role="alert">
+                              {assignError}
+                            </p>
+                          ) : null}
                         </div>
                       ) : null}
                     </td>
-                    <td className="px-4 py-3 tabular-nums">
+                    <td className="px-4 py-3 tabular-nums whitespace-nowrap">
                       {slip ? (
-                        <>
-                          <div className="text-sm font-semibold text-[#1A1A17]">
-                            {formatINR(Math.round(slip.netPayout))}
-                          </div>
-                          <div className="text-xs font-medium text-[#14532D]">
-                            +{formatINR(Math.round(slip.extraProfitVsBroker))}
-                          </div>
-                        </>
+                        (() => {
+                          const gainRounded = Math.round(slip.extraProfitVsBroker) || 0;
+                          return (
+                            <>
+                              <div className="text-sm font-semibold text-[#1A1A17]">
+                                {formatINR(Math.round(slip.netPayout) || 0)}
+                              </div>
+                              <div
+                                className={`text-xs font-medium ${
+                                  gainRounded < 0 ? "text-[#991B1B]" : "text-[#14532D]"
+                                }`}
+                              >
+                                {gainRounded >= 0 ? "+" : ""}
+                                {formatINR(gainRounded)}
+                              </div>
+                            </>
+                          );
+                        })()
                       ) : (
                         <button
                           type="button"
@@ -442,23 +537,46 @@ export function FarmerRegistryTab({
                             setAssigningId(farmer.id);
                             setAssignWeight("300");
                             setAssignGrade("A");
+                            setAssignError("");
                           }}
                           className="inline-flex items-center gap-1 min-h-[36px] sm:min-h-[28px] rounded-md border border-[#14532D] bg-[#F4F8F4] px-2.5 text-xs font-medium text-[#14532D] hover:bg-[#ECFDF5] active:scale-[0.98] cursor-pointer"
                         >
-                          <Truck className="h-3.5 w-3.5" strokeWidth={1.75} />
+                          <Truck className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
                           {isMl ? "ട്രക്കിൽ ചേർക്കുക" : "+ Add to Truck"}
                         </button>
                       )}
                     </td>
                     <td className="px-4 py-3 sm:px-5 text-right">
-                      <button
-                        type="button"
-                        onClick={() => void onDeleteFarmer(farmer.id)}
-                        aria-label={`Remove ${farmer.name}`}
-                        className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] sm:min-h-[34px] sm:min-w-[34px] rounded-lg text-[#57534E] hover:bg-[#FEF2F2] hover:text-[#991B1B] active:scale-[0.98] cursor-pointer"
-                      >
-                        <Trash2 className="h-4 w-4" strokeWidth={1.75} />
-                      </button>
+                      {confirmDeleteId === farmer.id ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await onDeleteFarmer(farmer.id);
+                              setConfirmDeleteId(null);
+                            }}
+                            className="min-h-[36px] sm:min-h-[30px] rounded-md bg-[#991B1B] px-2.5 text-xs font-medium text-white cursor-pointer"
+                          >
+                            {isMl ? "ഉറപ്പാക്കുക" : "Confirm"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="min-h-[36px] sm:min-h-[30px] rounded-md bg-[#F2EFE8] px-2 text-xs text-[#57534E] cursor-pointer"
+                          >
+                            {isMl ? "വേണ്ട" : "Cancel"}
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(farmer.id)}
+                          aria-label={`Remove ${farmer.name}`}
+                          className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] sm:min-h-[34px] sm:min-w-[34px] rounded-lg text-[#57534E] hover:bg-[#FEF2F2] hover:text-[#991B1B] active:scale-[0.98] cursor-pointer"
+                        >
+                          <Trash2 className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                        </button>
+                      )}
                     </td>
                   </tr>
                 );

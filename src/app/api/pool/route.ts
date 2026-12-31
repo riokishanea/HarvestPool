@@ -11,10 +11,22 @@ import {
   updateLotInPoolAsync,
   updatePoolAsync,
 } from "@/lib/db/repository";
-import { maskPhone } from "@/lib/db/supabase";
 import type { CropId, FarmerChannel, QualityGrade } from "@/types/harvestpool";
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function boundedPositive(value: unknown, min: number, max: number): number | null {
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === "boolean" ||
+    Array.isArray(value) ||
+    (typeof value === "string" && value.trim() === "")
+  ) {
+    return null;
+  }
   const num = Number(value);
   if (!Number.isFinite(num) || num < min || num > max) return null;
   return num;
@@ -38,7 +50,11 @@ export async function GET() {
 export async function POST(request: Request) {
   let body: Record<string, unknown> = {};
   try {
-    body = (await request.json()) as Record<string, unknown>;
+    const parsed: unknown = await request.json();
+    if (!isPlainObject(parsed)) {
+      return NextResponse.json({ error: "JSON body must be an object" }, { status: 400 });
+    }
+    body = parsed;
   } catch {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
@@ -49,7 +65,7 @@ export async function POST(request: Request) {
     switch (action) {
       case "add_farmer":
       case "add": {
-        const f = (body.farmer ?? {}) as Record<string, unknown>;
+        const f = isPlainObject(body.farmer) ? body.farmer : {};
         const weightKg = boundedPositive(f.weightKg, 1, 10000);
         if (weightKg === null) {
           return NextResponse.json(
@@ -90,7 +106,7 @@ export async function POST(request: Request) {
 
       case "update_farmer": {
         const id = cleanStr(body.id, "", 60);
-        const patch = (body.patch ?? {}) as Record<string, unknown>;
+        const patch = isPlainObject(body.patch) ? body.patch : {};
         if (!id) {
           return NextResponse.json({ error: "Entry id required" }, { status: 400 });
         }
@@ -122,6 +138,9 @@ export async function POST(request: Request) {
       case "remove_farmer":
       case "remove": {
         const id = cleanStr(body.id, "", 60);
+        if (!id) {
+          return NextResponse.json({ error: "Entry id required" }, { status: 400 });
+        }
         const state = await removeLotFromPoolAsync(id);
         if (!state) {
           return NextResponse.json({ error: "Entry not found" }, { status: 404 });
@@ -131,6 +150,9 @@ export async function POST(request: Request) {
 
       case "select_bid": {
         const bidId = cleanStr(body.bidId, "", 60);
+        if (!bidId) {
+          return NextResponse.json({ error: "bidId required" }, { status: 400 });
+        }
         const state = await selectBidAsync(bidId);
         if (!state) {
           return NextResponse.json({ error: "Truck bid not found" }, { status: 404 });
@@ -139,7 +161,7 @@ export async function POST(request: Request) {
       }
 
       case "add_bid": {
-        const b = (body.bid ?? {}) as Record<string, unknown>;
+        const b = isPlainObject(body.bid) ? body.bid : {};
         const capacityKg = boundedPositive(b.capacityKg, 100, 25000);
         const quotedHireCost = boundedPositive(b.quotedHireCost, 100, 100000);
         if (capacityKg === null || quotedHireCost === null) {
@@ -155,14 +177,14 @@ export async function POST(request: Request) {
             capacityKg,
             quotedHireCost,
             etaLabel: cleanStr(b.etaLabel, "Tomorrow 6:00 AM", 40),
-            contactPhone: maskPhone(cleanStr(b.contactPhone, "+91 98470 55199", 24)),
+            contactPhone: cleanStr(b.contactPhone, "+91 98470 55199", 24),
           })
         );
       }
 
       case "update_pool":
       case "update": {
-        const patch = (body.patch ?? {}) as Record<string, unknown>;
+        const patch = isPlainObject(body.patch) ? body.patch : {};
         const nextPatch: Parameters<typeof updatePoolAsync>[0] = {};
         if (typeof patch.cropId === "string" && CROP_ORDER.includes(patch.cropId as CropId)) {
           nextPatch.cropId = patch.cropId as CropId;

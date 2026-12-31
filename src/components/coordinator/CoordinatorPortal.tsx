@@ -52,6 +52,9 @@ export function CoordinatorPortal() {
     auditSummary,
     storageMode,
     isOffline,
+    isLoading,
+    lastError,
+    clearError,
     createFarmerProfile,
     updateFarmerProfile,
     deleteFarmerProfile,
@@ -62,6 +65,10 @@ export function CoordinatorPortal() {
     addBid,
     resetPool,
   } = useSyncedPool();
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
 
   useEffect(() => {
     try {
@@ -76,6 +83,21 @@ export function CoordinatorPortal() {
 
   const copy = UI_COPY[lang];
   const isMl = lang === "ml";
+  const roundedExtraProfit = Math.round(result.totalExtraProfitVsBroker) || 0;
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
+    let nextIndex: number | null = null;
+    if (e.key === "ArrowRight") nextIndex = (currentIndex + 1) % TAB_ITEMS.length;
+    else if (e.key === "ArrowLeft")
+      nextIndex = (currentIndex - 1 + TAB_ITEMS.length) % TAB_ITEMS.length;
+    else if (e.key === "Home") nextIndex = 0;
+    else if (e.key === "End") nextIndex = TAB_ITEMS.length - 1;
+    if (nextIndex === null) return;
+    e.preventDefault();
+    const nextTab = TAB_ITEMS[nextIndex].id;
+    setActiveTab(nextTab);
+    document.getElementById(`tab-${nextTab}`)?.focus();
+  };
 
   const persistLogin = (id: string) => {
     const clean = id.trim().toUpperCase();
@@ -131,6 +153,7 @@ export function CoordinatorPortal() {
             <button
               type="button"
               onClick={() => setLang(lang === "en" ? "ml" : "en")}
+              aria-label="Toggle language between English and Malayalam"
               className="min-h-[44px] px-3 rounded-lg bg-[#F2EFE8] text-xs font-semibold text-[#1A1A17] active:scale-[0.98] cursor-pointer"
             >
               {lang === "en" ? "മലയാളം" : "EN"}
@@ -158,6 +181,7 @@ export function CoordinatorPortal() {
 
             <button
               type="button"
+              aria-expanded={showOfficerForm}
               onClick={() => setShowOfficerForm((prev) => !prev)}
               className="w-full min-h-[44px] text-xs font-medium text-[#57534E] hover:text-[#1A1A17] cursor-pointer"
             >
@@ -256,6 +280,7 @@ export function CoordinatorPortal() {
             <button
               type="button"
               onClick={() => setLang(lang === "en" ? "ml" : "en")}
+              aria-label="Toggle language between English and Malayalam"
               className="min-h-[44px] sm:min-h-[38px] px-3 rounded-lg bg-[#F2EFE8] text-xs font-semibold text-[#1A1A17] active:scale-[0.98] cursor-pointer"
             >
               {lang === "en" ? "മലയാളം" : "EN"}
@@ -285,6 +310,7 @@ export function CoordinatorPortal() {
         {/* Clean 4-Metric Hairline Summary */}
         <section
           aria-label="Pool summary"
+          aria-busy={isLoading}
           className="no-print bg-white border border-[#E5E0D5] rounded-xl overflow-hidden grid grid-cols-2 lg:grid-cols-4"
         >
           <div className="p-4 border-b border-r lg:border-b-0 border-[#E5E0D5]">
@@ -292,31 +318,37 @@ export function CoordinatorPortal() {
               {copy.coordinator.kpi.farmers}
             </div>
             <div className="text-xl font-semibold text-[#1A1A17] tabular-nums mt-0.5">
-              {result.slips.length}
+              {isLoading ? "—" : result.slips.length}
             </div>
           </div>
 
           <div
             className={`p-4 border-b lg:border-b-0 lg:border-r border-[#E5E0D5] ${
-              result.isOverCapacity ? "bg-[#FEF2F2]" : "bg-white"
+              !isLoading && result.isOverCapacity ? "bg-[#FEF2F2]" : "bg-white"
             }`}
           >
             <div
               className={`text-xs ${
-                result.isOverCapacity ? "text-[#991B1B]" : "text-[#57534E]"
+                !isLoading && result.isOverCapacity ? "text-[#991B1B]" : "text-[#57534E]"
               }`}
             >
               {copy.coordinator.kpi.load}
             </div>
             <div
               className={`text-xl font-semibold tabular-nums mt-0.5 ${
-                result.isOverCapacity ? "text-[#991B1B]" : "text-[#1A1A17]"
+                !isLoading && result.isOverCapacity ? "text-[#991B1B]" : "text-[#1A1A17]"
               }`}
             >
-              {formatNumber(result.totalWeightKg)}
-              <span className="text-sm font-normal opacity-75">
-                /{formatNumber(config.truckCapacityKg)} kg
-              </span>
+              {isLoading ? (
+                "—"
+              ) : (
+                <>
+                  {formatNumber(result.totalWeightKg)}
+                  <span className="text-sm font-normal opacity-75">
+                    /{formatNumber(config.truckCapacityKg)} kg
+                  </span>
+                </>
+              )}
             </div>
           </div>
 
@@ -325,8 +357,14 @@ export function CoordinatorPortal() {
               {copy.coordinator.kpi.freight}
             </div>
             <div className="text-xl font-semibold text-[#1A1A17] tabular-nums mt-0.5">
-              {formatINR(result.pooledFreightPerKg, 2)}
-              <span className="text-sm font-normal text-[#57534E]">/kg</span>
+              {isLoading ? (
+                "—"
+              ) : (
+                <>
+                  {formatINR(result.pooledFreightPerKg, 2)}
+                  <span className="text-sm font-normal text-[#57534E]">/kg</span>
+                </>
+              )}
             </div>
           </div>
 
@@ -334,27 +372,57 @@ export function CoordinatorPortal() {
             <div className="text-xs text-[#57534E]">
               {copy.coordinator.kpi.extraProfit}
             </div>
-            <div className="text-xl font-semibold text-[#14532D] tabular-nums mt-0.5">
-              {result.totalExtraProfitVsBroker >= 0 ? "+" : ""}
-              {formatINR(Math.round(result.totalExtraProfitVsBroker))}
+            <div
+              className={`text-xl font-semibold tabular-nums mt-0.5 ${
+                !isLoading && roundedExtraProfit < 0 ? "text-[#991B1B]" : "text-[#14532D]"
+              }`}
+            >
+              {isLoading ? (
+                "—"
+              ) : (
+                <>
+                  {roundedExtraProfit >= 0 ? "+" : ""}
+                  {formatINR(roundedExtraProfit)}
+                </>
+              )}
             </div>
           </div>
         </section>
 
         {/* Simple Underline Tabs */}
+        {lastError ? (
+          <div
+            role="alert"
+            className="no-print flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-2.5 text-xs font-medium text-[#991B1B]"
+          >
+            <span>{lastError}</span>
+            <button
+              type="button"
+              onClick={clearError}
+              className="min-h-[32px] rounded-md px-2.5 text-xs font-semibold text-[#991B1B] hover:bg-[#FEE2E2] cursor-pointer"
+            >
+              {isMl ? "അടയ്ക്കുക" : "Dismiss"}
+            </button>
+          </div>
+        ) : null}
+
         <div
           role="tablist"
           aria-label="Coordinator workspace"
           className="no-print border-b border-[#E5E0D5] flex items-center gap-1 overflow-x-auto overscroll-x-contain"
         >
-          {TAB_ITEMS.map(({ id, icon: Icon }) => {
+          {TAB_ITEMS.map(({ id, icon: Icon }, idx) => {
             const active = activeTab === id;
             return (
               <button
                 key={id}
+                id={`tab-${id}`}
                 type="button"
                 role="tab"
                 aria-selected={active}
+                aria-controls={`panel-${id}`}
+                tabIndex={active ? 0 : -1}
+                onKeyDown={(e) => handleTabKeyDown(e, idx)}
                 onClick={() => setActiveTab(id)}
                 className={`inline-flex items-center gap-2 min-h-[44px] px-4 text-sm font-medium whitespace-nowrap border-b-2 transition-colors active:scale-[0.98] cursor-pointer ${
                   active
@@ -362,7 +430,7 @@ export function CoordinatorPortal() {
                     : "border-transparent text-[#57534E] hover:text-[#1A1A17]"
                 }`}
               >
-                <Icon className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+                <Icon className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
                 {copy.coordinator.tabs[id]}
               </button>
             );
@@ -370,7 +438,17 @@ export function CoordinatorPortal() {
         </div>
 
         {/* Active Tab */}
-        {activeTab === "bidding" ? (
+        <div role="tabpanel" id={`panel-${activeTab}`} aria-labelledby={`tab-${activeTab}`}>
+        {isLoading ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="bg-white border border-[#E5E0D5] rounded-xl px-5 py-10 text-center text-sm text-[#57534E]"
+          >
+            {isMl ? "വിവരങ്ങൾ ലോഡ് ചെയ്യുന്നു..." : "Loading live pool data..."}
+          </div>
+        ) : null}
+        {!isLoading && activeTab === "bidding" ? (
           <TruckBiddingAndPoolTab
             config={config}
             result={result}
@@ -382,7 +460,7 @@ export function CoordinatorPortal() {
           />
         ) : null}
 
-        {activeTab === "farmers" ? (
+        {!isLoading && activeTab === "farmers" ? (
           <FarmerRegistryTab
             farmers={farmers}
             result={result}
@@ -395,7 +473,7 @@ export function CoordinatorPortal() {
           />
         ) : null}
 
-        {activeTab === "pulse" ? (
+        {!isLoading && activeTab === "pulse" ? (
           <BreakevenAndPulseTab
             lang={lang}
             pooledFreightPerKg={result.pooledFreightPerKg}
@@ -403,7 +481,7 @@ export function CoordinatorPortal() {
           />
         ) : null}
 
-        {activeTab === "audit" ? (
+        {!isLoading && activeTab === "audit" ? (
           <BillAuditorTab
             lang={lang}
             audits={audits}
@@ -411,6 +489,7 @@ export function CoordinatorPortal() {
             onSaveAudit={saveBillAudit}
           />
         ) : null}
+        </div>
       </main>
 
       <footer className="no-print border-t border-[#E5E0D5] bg-white mt-8 pb-[env(safe-area-inset-bottom)]">

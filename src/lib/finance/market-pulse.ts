@@ -25,7 +25,7 @@ export function evaluateMarketPulse(input: MarketPulseInput): MarketPulseResult 
     const ratePerKg = nonNeg(
       input.grade === "A" ? mandi.gradeARatePerKg : mandi.gradeBRatePerKg
     );
-    const apmcFeePct = nonNeg(mandi.apmcFeePct);
+    const apmcFeePct = Math.min(100, nonNeg(mandi.apmcFeePct));
     const soloTruckCost = nonNeg(mandi.soloTruckCost);
     const grossPayout = yieldKg * ratePerKg;
 

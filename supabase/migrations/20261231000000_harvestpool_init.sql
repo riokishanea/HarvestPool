@@ -159,14 +159,21 @@ grant usage, select on all sequences in schema public to service_role;
 -- 2,515 kg total in winning ₹3,500 Eicher bid -> ₹1.39/kg freight
 -- Ramesh Nair (400 kg A): Gross ₹12,800 - Freight ₹556.66 - 2% fee ₹256 = ₹11,987 (+₹4,787 vs ₹7,200 broker)
 insert into public.farmers (
-  farmer_code, name, phone_masked, village, panchayat, primary_crop, land_acres, channel
+  farmer_code, name, phone_masked, phone_hash, village, panchayat, primary_crop, land_acres, channel
 ) values
-  ('HP-KTP-001', 'Ramesh Nair',     '+91 ••••• 11201', 'Kuttippuram', 'Kuttippuram Krishi Bhavan', 'tomato', 1.75, 'whatsapp'),
-  ('HP-KTP-002', 'Lakshmi Devi',    '+91 ••••• 11202', 'Valanchery',  'Kuttippuram Krishi Bhavan', 'tomato', 2.40, 'whatsapp'),
-  ('HP-KTP-003', 'Suresh Kumar',    '+91 ••••• 11203', 'Edappal',     'Kuttippuram Krishi Bhavan', 'banana', 2.10, 'whatsapp'),
-  ('HP-KTP-004', 'Fathima Beevi',   '+91 ••••• 11204', 'Pattambi',    'Kuttippuram Krishi Bhavan', 'tomato', 1.50, 'krishibhavan-walkin'),
-  ('HP-KTP-005', 'Joseph Varghese', '+91 ••••• 11205', 'Tirur',       'Kuttippuram Krishi Bhavan', 'onion',  2.00, 'krishibhavan-walkin')
+  ('HP-KTP-001', 'Ramesh Nair',     '+91 ••••• 11201', encode(sha256('919847011201'::bytea), 'hex'), 'Kuttippuram', 'Kuttippuram Krishi Bhavan', 'tomato', 1.75, 'whatsapp'),
+  ('HP-KTP-002', 'Lakshmi Devi',    '+91 ••••• 11202', encode(sha256('919847011202'::bytea), 'hex'), 'Valanchery',  'Kuttippuram Krishi Bhavan', 'tomato', 2.40, 'whatsapp'),
+  ('HP-KTP-003', 'Suresh Kumar',    '+91 ••••• 11203', encode(sha256('919847011203'::bytea), 'hex'), 'Edappal',     'Kuttippuram Krishi Bhavan', 'banana', 2.10, 'whatsapp'),
+  ('HP-KTP-004', 'Fathima Beevi',   '+91 ••••• 11204', encode(sha256('919847011204'::bytea), 'hex'), 'Pattambi',    'Kuttippuram Krishi Bhavan', 'tomato', 1.50, 'krishibhavan-walkin'),
+  ('HP-KTP-005', 'Joseph Varghese', '+91 ••••• 11205', encode(sha256('919847011205'::bytea), 'hex'), 'Tirur',       'Kuttippuram Krishi Bhavan', 'onion',  2.00, 'krishibhavan-walkin')
 on conflict (farmer_code) do nothing;
+
+-- Backfill phone_hash on existing seeded rows (idempotent)
+update public.farmers set phone_hash = encode(sha256('919847011201'::bytea), 'hex') where farmer_code = 'HP-KTP-001' and phone_hash is null;
+update public.farmers set phone_hash = encode(sha256('919847011202'::bytea), 'hex') where farmer_code = 'HP-KTP-002' and phone_hash is null;
+update public.farmers set phone_hash = encode(sha256('919847011203'::bytea), 'hex') where farmer_code = 'HP-KTP-003' and phone_hash is null;
+update public.farmers set phone_hash = encode(sha256('919847011204'::bytea), 'hex') where farmer_code = 'HP-KTP-004' and phone_hash is null;
+update public.farmers set phone_hash = encode(sha256('919847011205'::bytea), 'hex') where farmer_code = 'HP-KTP-005' and phone_hash is null;
 
 insert into public.truck_pools (
   id, crop_id, target_mandi_name, target_mandi_name_ml, window_hours, selected_bid_id,

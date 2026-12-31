@@ -82,6 +82,7 @@ export function WhatsAppPhoneSimulator({
 
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const speechTimerRef = useRef<number | null>(null);
 
   // Latest bot message quick replies derived during render
   let latestQuickReplies = messages[0]?.quickReplies ?? [];
@@ -105,8 +106,16 @@ export function WhatsAppPhoneSimulator({
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
+      if (speechTimerRef.current !== null) {
+        window.clearTimeout(speechTimerRef.current);
+      }
     };
   }, []);
+
+  useEffect(() => {
+    stopSpeaking();
+    setSpeakingId(null);
+  }, [language]);
 
   const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -128,10 +137,10 @@ export function WhatsAppPhoneSimulator({
     if (!started) {
       setSpeechNotice(true);
       setSpeakingId(null);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
+      if (speechTimerRef.current !== null) {
+        window.clearTimeout(speechTimerRef.current);
       }
-      copyTimerRef.current = window.setTimeout(() => setSpeechNotice(false), 3000);
+      speechTimerRef.current = window.setTimeout(() => setSpeechNotice(false), 3000);
       return;
     }
     setSpeechNotice(false);
@@ -139,19 +148,26 @@ export function WhatsAppPhoneSimulator({
   };
 
   const handleCopySlip = async (msgId: string, slipText: string) => {
+    let ok = false;
     try {
       await navigator.clipboard.writeText(slipText);
+      ok = true;
     } catch {
-      const area = document.createElement("textarea");
-      area.value = slipText;
-      area.setAttribute("readonly", "");
-      area.style.position = "absolute";
-      area.style.left = "-9999px";
-      document.body.appendChild(area);
-      area.select();
-      document.execCommand("copy");
-      document.body.removeChild(area);
+      try {
+        const area = document.createElement("textarea");
+        area.value = slipText;
+        area.setAttribute("readonly", "");
+        area.style.position = "absolute";
+        area.style.left = "-9999px";
+        document.body.appendChild(area);
+        area.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(area);
+      } catch {
+        ok = false;
+      }
     }
+    if (!ok) return;
     setCopiedId(msgId);
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
@@ -204,6 +220,7 @@ export function WhatsAppPhoneSimulator({
         ref={scrollerRef}
         role="log"
         aria-live="polite"
+        aria-busy={isSending}
         className="overscroll-contain-y flex h-[430px] flex-col gap-3 bg-[#ECE5DD] px-3 py-4 sm:h-[480px] sm:px-4"
       >
 
@@ -378,7 +395,7 @@ export function WhatsAppPhoneSimulator({
           enterKeyHint="send"
           disabled={isSending}
           aria-label={copy.inputPlaceholder}
-          className="min-h-[44px] min-w-0 flex-1 rounded-full border border-[#E5E0D5] bg-white px-4 text-base text-[#1A1A17] placeholder:text-[#78716C] focus:border-[#14532D] focus:outline-none disabled:opacity-60"
+          className="min-h-[44px] min-w-0 flex-1 rounded-full border border-[#E5E0D5] bg-white px-4 text-base text-[#1A1A17] placeholder:text-[#78716C] focus:border-[#14532D] focus-visible:outline-2 focus-visible:outline-[#14532D] focus-visible:outline-offset-0 disabled:opacity-60"
         />
         <button
           type="submit"

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, Check, RefreshCw, Truck } from "lucide-react";
 import {
   CROP_ORDER,
@@ -32,6 +32,11 @@ interface BreakevenAndPulseTabProps {
   }) => Promise<CropMarketSnapshot | null>;
 }
 
+function parseNonNeg(raw: string): number {
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
 export function BreakevenAndPulseTab({
   lang,
   pooledFreightPerKg,
@@ -49,33 +54,55 @@ export function BreakevenAndPulseTab({
   const [retailRate, setRetailRate] = useState(60);
   const [marketSnapshot, setMarketSnapshot] = useState<CropMarketSnapshot | null>(null);
   const [loadingRates, setLoadingRates] = useState(false);
+  const [ratesError, setRatesError] = useState("");
+  const [applyError, setApplyError] = useState("");
   const [appliedMandiId, setAppliedMandiId] = useState<string | null>(null);
+  const fetchIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const crop = CROP_PRESETS[cropId];
 
   const fetchMarketRates = useCallback(async (targetCrop: CropId, refresh = false) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = fetchIdRef.current + 1;
+    fetchIdRef.current = reqId;
     setLoadingRates(true);
+    setRatesError("");
     try {
       const url = `/api/market-rates?crop=${encodeURIComponent(targetCrop)}${
         refresh ? "&refresh=1" : ""
       }`;
-      const res = await fetch(url, { cache: "no-store" });
+      const res = await fetch(url, { cache: "no-store", signal: controller.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const snap = (await res.json()) as CropMarketSnapshot;
+      if (reqId !== fetchIdRef.current || controller.signal.aborted) return;
       setMarketSnapshot(snap);
       if (snap.source === "vfpck-live" || snap.source === "supabase-cache" || snap.source === "supplyco-statutory") {
         setBrokerRate(snap.localBrokerRatePerKg);
         setRetailRate(snap.cityRetailRatePerKg);
       }
-    } catch {
+      if (refresh) setAppliedMandiId(null);
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") return;
+      if (reqId !== fetchIdRef.current) return;
       setMarketSnapshot(null);
+      setRatesError(
+        refresh ? "refresh-failed" : "load-failed"
+      );
     } finally {
-      setLoadingRates(false);
+      if (reqId === fetchIdRef.current && !controller.signal.aborted) {
+        setLoadingRates(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void fetchMarketRates(cropId, false);
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [cropId, fetchMarketRates]);
 
   const handleSelectCrop = (nextId: CropId) => {
@@ -89,6 +116,8 @@ export function BreakevenAndPulseTab({
     setBrokerRate(preset.localBrokerRatePerKg);
     setRetailRate(preset.cityRetailRatePerKg);
     setAppliedMandiId(null);
+    setRatesError("");
+    setApplyError("");
   };
 
   const activeMandis =
@@ -164,6 +193,7 @@ export function BreakevenAndPulseTab({
             <button
               key={id}
               type="button"
+              aria-pressed={cropId === id}
               onClick={() => handleSelectCrop(id)}
               className={`min-h-[40px] sm:min-h-[34px] px-3 rounded-full text-xs font-medium active:scale-[0.98] cursor-pointer ${
                 cropId === id
@@ -182,8 +212,9 @@ export function BreakevenAndPulseTab({
             <input
               type="number"
               inputMode="numeric"
+              min={0}
               value={yieldKg}
-              onChange={(e) => setYieldKg(Number(e.target.value) || 0)}
+              onChange={(e) => setYieldKg(parseNonNeg(e.target.value))}
               className="mt-1 w-full min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
             />
           </label>
@@ -194,7 +225,11 @@ export function BreakevenAndPulseTab({
                 <button
                   key={g}
                   type="button"
-                  onClick={() => setGrade(g)}
+                  aria-pressed={grade === g}
+                  onClick={() => {
+                    setGrade(g);
+                    setAppliedMandiId(null);
+                  }}
                   className={`min-h-[34px] rounded-md text-xs font-semibold cursor-pointer ${
                     grade === g ? "bg-white text-[#14532D]" : "text-[#57534E]"
                   }`}
@@ -209,8 +244,9 @@ export function BreakevenAndPulseTab({
             <input
               type="number"
               inputMode="numeric"
+              min={0}
               value={seeds}
-              onChange={(e) => setSeeds(Number(e.target.value) || 0)}
+              onChange={(e) => setSeeds(parseNonNeg(e.target.value))}
               className="mt-1 w-full min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
             />
           </label>
@@ -219,8 +255,9 @@ export function BreakevenAndPulseTab({
             <input
               type="number"
               inputMode="numeric"
+              min={0}
               value={fertilizer}
-              onChange={(e) => setFertilizer(Number(e.target.value) || 0)}
+              onChange={(e) => setFertilizer(parseNonNeg(e.target.value))}
               className="mt-1 w-full min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
             />
           </label>
@@ -229,8 +266,9 @@ export function BreakevenAndPulseTab({
             <input
               type="number"
               inputMode="numeric"
+              min={0}
               value={labor}
-              onChange={(e) => setLabor(Number(e.target.value) || 0)}
+              onChange={(e) => setLabor(parseNonNeg(e.target.value))}
               className="mt-1 w-full min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
             />
           </label>
@@ -239,8 +277,9 @@ export function BreakevenAndPulseTab({
             <input
               type="number"
               inputMode="numeric"
+              min={0}
               value={other}
-              onChange={(e) => setOther(Number(e.target.value) || 0)}
+              onChange={(e) => setOther(parseNonNeg(e.target.value))}
               className="mt-1 w-full min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
             />
           </label>
@@ -249,8 +288,10 @@ export function BreakevenAndPulseTab({
             <input
               type="number"
               inputMode="decimal"
+              min={0}
+              step="any"
               value={brokerRate}
-              onChange={(e) => setBrokerRate(Number(e.target.value) || 0)}
+              onChange={(e) => setBrokerRate(parseNonNeg(e.target.value))}
               className="mt-1 w-full min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
             />
           </label>
@@ -259,8 +300,10 @@ export function BreakevenAndPulseTab({
             <input
               type="number"
               inputMode="decimal"
+              min={0}
+              step="any"
               value={retailRate}
-              onChange={(e) => setRetailRate(Number(e.target.value) || 0)}
+              onChange={(e) => setRetailRate(parseNonNeg(e.target.value))}
               className="mt-1 w-full min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
             />
           </label>
@@ -296,27 +339,37 @@ export function BreakevenAndPulseTab({
             <div>
               <div className="text-xs text-[#57534E]">{isMl ? "ബ്രോക്കർ" : "Local Broker"}</div>
               <div className="font-semibold text-[#1A1A17]">
-                {formatINR(Math.round(pulse.workedComparison.localBrokerNet))}
+                {formatINR(Math.round(pulse.workedComparison.localBrokerNet) || 0)}
               </div>
             </div>
-            <ArrowRight className="h-4 w-4 text-[#57534E]" strokeWidth={1.75} />
+            <ArrowRight className="h-4 w-4 text-[#57534E]" strokeWidth={1.75} aria-hidden="true" />
             <div>
               <div className="text-xs text-[#57534E]">{isMl ? "ഒറ്റയ്ക്ക് ട്രക്ക്" : "Solo Haul"}</div>
               <div className="font-semibold text-[#1A1A17]">
-                {formatINR(Math.round(pulse.workedComparison.soloBestNet))}
+                {formatINR(Math.round(pulse.workedComparison.soloBestNet) || 0)}
               </div>
             </div>
-            <ArrowRight className="h-4 w-4 text-[#14532D]" strokeWidth={1.75} />
+            <ArrowRight className="h-4 w-4 text-[#14532D]" strokeWidth={1.75} aria-hidden="true" />
             <div>
               <div className="text-xs font-medium text-[#14532D]">
                 {isMl ? "പങ്കിട്ട ട്രക്ക്" : "Pooled Truck"}
               </div>
-              <div className="text-lg font-semibold text-[#14532D]">
-                {formatINR(Math.round(pulse.workedComparison.pooledBestNet))}
-                <span className="ml-1.5 text-xs font-medium">
-                  (+{formatINR(Math.round(pulse.workedComparison.extraProfitVsBroker))})
-                </span>
-              </div>
+              {(() => {
+                const extraRounded = Math.round(pulse.workedComparison.extraProfitVsBroker) || 0;
+                return (
+                  <div
+                    className={`text-lg font-semibold ${
+                      extraRounded < 0 ? "text-[#991B1B]" : "text-[#14532D]"
+                    }`}
+                  >
+                    {formatINR(Math.round(pulse.workedComparison.pooledBestNet) || 0)}
+                    <span className="ml-1.5 text-xs font-medium">
+                      ({extraRounded >= 0 ? "+" : ""}
+                      {formatINR(extraRounded)})
+                    </span>
+                  </div>
+                );
+              })()}
             </div>
           </div>
         </section>
@@ -351,10 +404,23 @@ export function BreakevenAndPulseTab({
               <RefreshCw
                 className={`h-3.5 w-3.5 ${loadingRates ? "animate-spin" : ""}`}
                 strokeWidth={1.75}
+                aria-hidden="true"
               />
               {isMl ? "പുതുക്കുക" : "Refresh Live"}
             </button>
           </div>
+          {ratesError || applyError ? (
+            <div
+              role="alert"
+              className="border-b border-[#FECACA] bg-[#FEF2F2] px-4 py-2 text-xs font-medium text-[#991B1B] sm:px-5"
+            >
+              {applyError
+                ? applyError
+                : isMl
+                  ? "ലൈവ് നിരക്ക് ലഭ്യമായില്ല. സൂചക നിരക്കുകൾ കാണിക്കുന്നു."
+                  : "Live rates unavailable. Showing indicative reference benchmarks."}
+            </div>
+          ) : null}
           <div className="overflow-x-auto overscroll-x-contain">
             <table className="w-full text-left border-collapse">
               <thead>
@@ -386,21 +452,31 @@ export function BreakevenAndPulseTab({
                           {m.distanceKm} km
                         </div>
                       </td>
-                      <td className="px-4 py-3 text-sm text-[#1A1A17] tabular-nums">
+                      <td className="px-4 py-3 text-sm text-[#1A1A17] tabular-nums whitespace-nowrap">
                         {formatINR(m.ratePerKg)}/kg
                       </td>
-                      <td className="px-4 py-3 text-sm font-semibold text-[#1A1A17] tabular-nums">
-                        {formatINR(Math.round(m.pooledNetPayout))}
+                      <td className="px-4 py-3 text-sm font-semibold text-[#1A1A17] tabular-nums whitespace-nowrap">
+                        {formatINR(Math.round(m.pooledNetPayout) || 0)}
                       </td>
-                      <td className="px-4 py-3 text-sm font-medium text-[#14532D] tabular-nums">
-                        {m.gainVsBrokerPooled >= 0 ? "+" : ""}
-                        {formatINR(Math.round(m.gainVsBrokerPooled))}
-                      </td>
+                      {(() => {
+                        const gainRounded = Math.round(m.gainVsBrokerPooled) || 0;
+                        return (
+                          <td
+                            className={`px-4 py-3 text-sm font-medium tabular-nums whitespace-nowrap ${
+                              gainRounded < 0 ? "text-[#991B1B]" : "text-[#14532D]"
+                            }`}
+                          >
+                            {gainRounded >= 0 ? "+" : ""}
+                            {formatINR(gainRounded)}
+                          </td>
+                        );
+                      })()}
                       <td className="px-4 py-3 sm:px-5 text-right">
                         <button
                           type="button"
                           onClick={async () => {
-                            await onApplyMandiToPool({
+                            setApplyError("");
+                            const snap = await onApplyMandiToPool({
                               cropId,
                               mandiId: m.id,
                               gradeARatePerKg: rawMandi?.gradeARatePerKg ?? m.ratePerKg,
@@ -410,7 +486,15 @@ export function BreakevenAndPulseTab({
                               targetMandiName: m.name,
                               targetMandiNameMl: m.nameMl,
                             });
-                            setAppliedMandiId(m.id);
+                            if (snap) {
+                              setAppliedMandiId(m.id);
+                            } else {
+                              setApplyError(
+                                isMl
+                                  ? "ട്രക്ക് പൂളിൽ നിരക്ക് അപ്ഡേറ്റ് ചെയ്യാനായില്ല."
+                                  : "Could not apply mandi rate to the truck pool."
+                              );
+                            }
                           }}
                           className={`inline-flex items-center gap-1 min-h-[36px] sm:min-h-[30px] px-2.5 rounded-lg text-xs font-medium active:scale-[0.98] cursor-pointer ${
                             isApplied

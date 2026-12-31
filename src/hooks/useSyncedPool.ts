@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { DEFAULT_TOMATO_POOL } from "@/constants/crops-and-mandis";
+import { CROP_PRESETS, DEFAULT_TOMATO_POOL } from "@/constants/crops-and-mandis";
 import { calculateTruckPool } from "@/lib/finance/truck-pool";
 import type {
   BillAuditInput,
@@ -20,6 +20,49 @@ import type {
 
 const STORAGE_KEY = "harvestpool_pool_v1";
 
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "name" in err &&
+    (err as { name?: string }).name === "AbortError"
+  );
+}
+
+async function readErrorMessage(res: Response): Promise<string> {
+  try {
+    const data = (await res.json()) as { error?: unknown };
+    if (typeof data.error === "string" && data.error.trim()) {
+      return data.error.trim();
+    }
+  } catch {
+    // Non-JSON error body
+  }
+  return `HTTP ${res.status}`;
+}
+
+function isValidCachedPool(value: unknown): value is TruckPoolConfig {
+  if (!value || typeof value !== "object") return false;
+  const parsed = value as Partial<TruckPoolConfig>;
+  return (
+    typeof parsed.id === "string" &&
+    typeof parsed.cropId === "string" &&
+    Object.hasOwn(CROP_PRESETS, parsed.cropId) &&
+    typeof parsed.targetMandiName === "string" &&
+    typeof parsed.targetMandiNameMl === "string" &&
+    Number.isFinite(parsed.truckHireCost) &&
+    Number.isFinite(parsed.truckCapacityKg) &&
+    Number.isFinite(parsed.gradeARatePerKg) &&
+    Number.isFinite(parsed.gradeBRatePerKg) &&
+    Number.isFinite(parsed.localBrokerRatePerKg) &&
+    Number.isFinite(parsed.cityRetailRatePerKg) &&
+    Number.isFinite(parsed.apmcFeePct) &&
+    Array.isArray(parsed.entries) &&
+    Array.isArray(parsed.bids)
+  );
+}
+
 function saveLocal(config: TruckPoolConfig): void {
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
@@ -32,11 +75,8 @@ function loadLocal(): TruckPoolConfig | null {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as TruckPoolConfig;
-    if (parsed && Array.isArray(parsed.entries) && Array.isArray(parsed.bids)) {
-      return parsed;
-    }
-    return null;
+    const parsed: unknown = JSON.parse(raw);
+    return isValidCachedPool(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -54,11 +94,19 @@ export function useSyncedPool() {
   const [storageMode, setStorageMode] = useState<StorageMode>("memory-demo");
   const [isOffline, setIsOffline] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
+  const [lastError, setLastError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const mutationVersionRef = useRef(0);
 
   const result: TruckPoolResult = useMemo(() => calculateTruckPool(config), [config]);
 
+  const clearError = useCallback(() => {
+    if (mountedRef.current) setLastError(null);
+  }, []);
+
   const applyState = useCallback((nextConfig: TruckPoolConfig) => {
+    if (!mountedRef.current) return;
     setConfig(nextConfig);
     saveLocal(nextConfig);
   }, []);
@@ -67,6 +115,7 @@ export function useSyncedPool() {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    const versionAtStart = mutationVersionRef.current;
 
     try {
       const [poolRes, farmersRes, auditsRes] = await Promise.all([
@@ -74,52 +123,122 @@ export function useSyncedPool() {
         fetch("/api/farmers", { cache: "no-store", signal: controller.signal }),
         fetch("/api/audits", { cache: "no-store", signal: controller.signal }),
       ]);
-      if (!poolRes.ok) throw new Error(`HTTP ${poolRes.status}`);
+      if (controller.signal.aborted || !mountedRef.current) return;
+      if (mutationVersionRef.current !== versionAtStart) return;
+
+      if (!poolRes.ok) {
+        const message = await readErrorMessage(poolRes);
+        if (poolRes.status >= 500) {
+          throw new Error(message);
+        }
+        setLastError(message);
+        return;
+      }
+
       const poolData = (await poolRes.json()) as {
         config: TruckPoolConfig;
         storageMode?: StorageMode;
       };
-      if (controller.signal.aborted) return;
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        mutationVersionRef.current !== versionAtStart
+      ) {
+        return;
+      }
       applyState(poolData.config);
       if (poolData.storageMode) setStorageMode(poolData.storageMode);
 
+      const degradedErrors: string[] = [];
+      let serverError = false;
+
       if (farmersRes.ok) {
-        const farmerData = (await farmersRes.json()) as {
-          farmers: FarmerRecord[];
-          storageMode?: StorageMode;
-        };
-        if (!controller.signal.aborted) {
-          setFarmers(farmerData.farmers);
-          if (farmerData.storageMode) setStorageMode(farmerData.storageMode);
+        try {
+          const farmerData = (await farmersRes.json()) as {
+            farmers: FarmerRecord[];
+            storageMode?: StorageMode;
+          };
+          if (
+            !controller.signal.aborted &&
+            mountedRef.current &&
+            mutationVersionRef.current === versionAtStart &&
+            Array.isArray(farmerData.farmers)
+          ) {
+            setFarmers(farmerData.farmers);
+            if (farmerData.storageMode) setStorageMode(farmerData.storageMode);
+          }
+        } catch {
+          degradedErrors.push("Failed to parse farmers response");
+          serverError = true;
         }
+      } else {
+        degradedErrors.push(`Farmers sync failed (${farmersRes.status})`);
+        if (farmersRes.status >= 500) serverError = true;
       }
+
       if (auditsRes.ok) {
-        const auditData = (await auditsRes.json()) as {
-          audits: BillAuditRecord[];
-          summary: BillAuditSummary;
-        };
-        if (!controller.signal.aborted) {
-          setAudits(auditData.audits);
-          setAuditSummary(auditData.summary);
+        try {
+          const auditData = (await auditsRes.json()) as {
+            audits: BillAuditRecord[];
+            summary: BillAuditSummary;
+          };
+          if (
+            !controller.signal.aborted &&
+            mountedRef.current &&
+            mutationVersionRef.current === versionAtStart &&
+            Array.isArray(auditData.audits) &&
+            auditData.summary
+          ) {
+            setAudits(auditData.audits);
+            setAuditSummary(auditData.summary);
+          }
+        } catch {
+          degradedErrors.push("Failed to parse audits response");
+          serverError = true;
+        }
+      } else {
+        degradedErrors.push(`Audits sync failed (${auditsRes.status})`);
+        if (auditsRes.status >= 500) serverError = true;
+      }
+
+      if (
+        !controller.signal.aborted &&
+        mountedRef.current &&
+        mutationVersionRef.current === versionAtStart
+      ) {
+        if (degradedErrors.length > 0) {
+          setLastError(degradedErrors.join("; "));
+          setIsOffline(serverError);
+        } else {
+          setLastError(null);
+          setIsOffline(false);
         }
       }
-      setIsOffline(false);
     } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") return;
+      if (isAbortError(err, controller.signal) || !mountedRef.current) return;
+      if (mutationVersionRef.current !== versionAtStart) return;
       const cached = loadLocal();
       if (cached) setConfig(cached);
       setIsOffline(true);
+      setLastError(err instanceof Error ? err.message : "Network error");
     } finally {
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && mountedRef.current) {
         setIsLoading(false);
       }
     }
   }, [applyState]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void refreshPool();
+    const handleOnline = () => {
+      void refreshPool();
+    };
+    window.addEventListener("online", handleOnline);
     return () => {
+      mountedRef.current = false;
       abortRef.current?.abort();
+      window.removeEventListener("online", handleOnline);
     };
   }, [refreshPool]);
 
@@ -127,28 +246,43 @@ export function useSyncedPool() {
     async (
       payload: Record<string, unknown>,
       offlineUpdater: (prev: TruckPoolConfig) => TruckPoolConfig
-    ) => {
+    ): Promise<boolean> => {
+      mutationVersionRef.current += 1;
       try {
         const res = await fetch("/api/pool", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) {
+          const message = await readErrorMessage(res);
+          if (!mountedRef.current) return false;
+          if (res.status >= 400 && res.status < 500) {
+            setLastError(message);
+            return false;
+          }
+          throw new Error(message);
+        }
         const data = (await res.json()) as {
           config: TruckPoolConfig;
           storageMode?: StorageMode;
         };
+        if (!mountedRef.current) return false;
         applyState(data.config);
         if (data.storageMode) setStorageMode(data.storageMode);
         setIsOffline(false);
-      } catch {
+        setLastError(null);
+        return true;
+      } catch (err) {
+        if (!mountedRef.current) return false;
         setConfig((prev) => {
           const next = offlineUpdater(prev);
           saveLocal(next);
           return next;
         });
         setIsOffline(true);
+        setLastError(err instanceof Error ? err.message : "Network error");
+        return false;
       }
     },
     [applyState]
@@ -164,25 +298,38 @@ export function useSyncedPool() {
       channel: FarmerChannel;
       weightKg?: number;
       grade?: QualityGrade;
-    }) => {
+    }): Promise<boolean> => {
+      mutationVersionRef.current += 1;
       try {
         const res = await fetch("/api/farmers", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(input),
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) {
+          const message = await readErrorMessage(res);
+          if (!mountedRef.current) return false;
+          setLastError(message);
+          if (res.status >= 500) setIsOffline(true);
+          return false;
+        }
         const data = (await res.json()) as {
           farmers: FarmerRecord[];
           config: TruckPoolConfig;
           storageMode?: StorageMode;
         };
+        if (!mountedRef.current) return false;
         setFarmers(data.farmers);
         applyState(data.config);
         if (data.storageMode) setStorageMode(data.storageMode);
         setIsOffline(false);
-      } catch {
+        setLastError(null);
+        return true;
+      } catch (err) {
+        if (!mountedRef.current) return false;
         setIsOffline(true);
+        setLastError(err instanceof Error ? err.message : "Network error");
+        return false;
       }
     },
     [applyState]
@@ -200,48 +347,74 @@ export function useSyncedPool() {
         weightKg: number;
         grade: QualityGrade;
       }>
-    ) => {
+    ): Promise<boolean> => {
+      mutationVersionRef.current += 1;
       try {
         const res = await fetch("/api/farmers", {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ id, ...patch }),
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) {
+          const message = await readErrorMessage(res);
+          if (!mountedRef.current) return false;
+          setLastError(message);
+          if (res.status >= 500) setIsOffline(true);
+          return false;
+        }
         const data = (await res.json()) as {
           farmers: FarmerRecord[];
           config: TruckPoolConfig;
           storageMode?: StorageMode;
         };
+        if (!mountedRef.current) return false;
         setFarmers(data.farmers);
         applyState(data.config);
         if (data.storageMode) setStorageMode(data.storageMode);
         setIsOffline(false);
-      } catch {
+        setLastError(null);
+        return true;
+      } catch (err) {
+        if (!mountedRef.current) return false;
         setIsOffline(true);
+        setLastError(err instanceof Error ? err.message : "Network error");
+        return false;
       }
     },
     [applyState]
   );
 
   const deleteFarmerProfile = useCallback(
-    async (id: string) => {
+    async (id: string): Promise<boolean> => {
+      mutationVersionRef.current += 1;
       try {
         const res = await fetch(`/api/farmers?id=${encodeURIComponent(id)}`, {
           method: "DELETE",
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) {
+          const message = await readErrorMessage(res);
+          if (!mountedRef.current) return false;
+          setLastError(message);
+          if (res.status >= 500) setIsOffline(true);
+          return false;
+        }
         const data = (await res.json()) as {
           farmers: FarmerRecord[];
           config: TruckPoolConfig;
           storageMode?: StorageMode;
         };
+        if (!mountedRef.current) return false;
         setFarmers(data.farmers);
         applyState(data.config);
         if (data.storageMode) setStorageMode(data.storageMode);
         setIsOffline(false);
-      } catch {
+        setLastError(null);
+        return true;
+      } catch (err) {
+        if (!mountedRef.current) return false;
         setIsOffline(true);
+        setLastError(err instanceof Error ? err.message : "Network error");
+        return false;
       }
     },
     [applyState]
@@ -275,7 +448,7 @@ export function useSyncedPool() {
     (farmerId: string, weightKg: number, grade: QualityGrade) =>
       mutatePool({ action: "assign_farmer", farmerId, weightKg, grade }, (prev) => {
         const farmer = farmers.find((f) => f.id === farmerId);
-        if (!farmer) return prev;
+        if (!farmer || !Number.isFinite(weightKg) || weightKg <= 0) return prev;
         return {
           ...prev,
           entries: [
@@ -308,24 +481,35 @@ export function useSyncedPool() {
       targetMandiName?: string;
       targetMandiNameMl?: string;
     }): Promise<CropMarketSnapshot | null> => {
+      mutationVersionRef.current += 1;
       try {
         const res = await fetch("/api/market-rates", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ action: "apply_to_pool", ...payload }),
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) {
+          const message = await readErrorMessage(res);
+          if (!mountedRef.current) return null;
+          setLastError(message);
+          if (res.status >= 500) setIsOffline(true);
+          return null;
+        }
         const data = (await res.json()) as {
           config: TruckPoolConfig;
           storageMode?: StorageMode;
           snapshot?: CropMarketSnapshot;
         };
+        if (!mountedRef.current) return null;
         applyState(data.config);
         if (data.storageMode) setStorageMode(data.storageMode);
         setIsOffline(false);
+        setLastError(null);
         return data.snapshot ?? null;
-      } catch {
+      } catch (err) {
+        if (!mountedRef.current) return null;
         setIsOffline(true);
+        setLastError(err instanceof Error ? err.message : "Network error");
         return null;
       }
     },
@@ -336,25 +520,36 @@ export function useSyncedPool() {
     async (
       input: BillAuditInput & { farmerName?: string; channel?: FarmerChannel }
     ): Promise<boolean> => {
+      mutationVersionRef.current += 1;
       try {
         const res = await fetch("/api/audits", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(input),
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) {
+          const message = await readErrorMessage(res);
+          if (!mountedRef.current) return false;
+          setLastError(message);
+          if (res.status >= 500) setIsOffline(true);
+          return false;
+        }
         const data = (await res.json()) as {
           audits: BillAuditRecord[];
           summary: BillAuditSummary;
           storageMode?: StorageMode;
         };
+        if (!mountedRef.current) return false;
         setAudits(data.audits);
         setAuditSummary(data.summary);
         if (data.storageMode) setStorageMode(data.storageMode);
         setIsOffline(false);
+        setLastError(null);
         return true;
-      } catch {
+      } catch (err) {
+        if (!mountedRef.current) return false;
         setIsOffline(true);
+        setLastError(err instanceof Error ? err.message : "Network error");
         return false;
       }
     },
@@ -375,6 +570,8 @@ export function useSyncedPool() {
     storageMode,
     isOffline,
     isLoading,
+    lastError,
+    clearError,
     refreshPool,
     applyState,
     createFarmerProfile,

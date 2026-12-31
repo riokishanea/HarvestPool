@@ -11,6 +11,11 @@ function nonNeg(value: number): number {
   return Number.isFinite(value) && value > 0 ? value : 0;
 }
 
+function roundMoney(value: number): number {
+  const rounded = Math.round(value * 100) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
 /**
  * Deterministic Regulated Mandi / APMC–VFPCK settlement slip auditor.
  * Supports a configurable commission cap (defaults to 2% APMC benchmark).
@@ -25,41 +30,45 @@ export function auditBuyerBill(input: BillAuditInput): BillAuditResult {
     typeof input.commissionCapPct === "number" &&
     Number.isFinite(input.commissionCapPct) &&
     input.commissionCapPct >= 0
-      ? input.commissionCapPct
+      ? Math.min(100, input.commissionCapPct)
       : APMC_RULES.MAX_COMMISSION_PCT;
 
-  const grossAmount = weightKg * agreedRatePerKg;
-  const maxAllowedCommission = grossAmount * (commissionCapPct / 100);
-  const maxAllowedMoistureKg = weightKg * (APMC_RULES.MAX_MOISTURE_CUT_PCT / 100);
-  const moistureChargedValue = moistureCutKg * agreedRatePerKg;
-  const maxAllowedMoistureValue = maxAllowedMoistureKg * agreedRatePerKg;
+  const grossAmount = roundMoney(weightKg * agreedRatePerKg);
+  const maxAllowedCommission = roundMoney(grossAmount * (commissionCapPct / 100));
+  const maxAllowedMoistureKg = roundMoney(weightKg * (APMC_RULES.MAX_MOISTURE_CUT_PCT / 100));
+  const moistureChargedValue = roundMoney(moistureCutKg * agreedRatePerKg);
+  const maxAllowedMoistureValue = roundMoney(maxAllowedMoistureKg * agreedRatePerKg);
   const maxAllowedHandling =
     weightKg > 0
-      ? Math.max(
-          APMC_RULES.MIN_HANDLING_ALLOWANCE_INR,
-          weightKg * APMC_RULES.MAX_HANDLING_FEE_PER_KG
+      ? roundMoney(
+          Math.max(
+            APMC_RULES.MIN_HANDLING_ALLOWANCE_INR,
+            weightKg * APMC_RULES.MAX_HANDLING_FEE_PER_KG
+          )
         )
       : 0;
 
-  const commissionOvercharge = Math.max(0, commissionCharged - maxAllowedCommission);
-  const moistureOvercharge = Math.max(0, moistureChargedValue - maxAllowedMoistureValue);
-  const handlingOvercharge = Math.max(0, handlingFeesCharged - maxAllowedHandling);
+  const commissionOvercharge = roundMoney(Math.max(0, commissionCharged - maxAllowedCommission));
+  const moistureOvercharge = roundMoney(Math.max(0, moistureChargedValue - maxAllowedMoistureValue));
+  const handlingOvercharge = roundMoney(Math.max(0, handlingFeesCharged - maxAllowedHandling));
 
-  const totalChargedDeductions =
-    commissionCharged + moistureChargedValue + handlingFeesCharged;
-  const totalAllowedDeductions =
-    maxAllowedCommission + maxAllowedMoistureValue + maxAllowedHandling;
+  const totalChargedDeductions = roundMoney(
+    commissionCharged + moistureChargedValue + handlingFeesCharged
+  );
+  const totalAllowedDeductions = roundMoney(
+    maxAllowedCommission + maxAllowedMoistureValue + maxAllowedHandling
+  );
 
-  const expectedSlipArithmeticNet = grossAmount - totalChargedDeductions;
+  const expectedSlipArithmeticNet = roundMoney(Math.max(0, grossAmount - totalChargedDeductions));
   const hasCashPaid =
     typeof input.netPaidByBuyer === "number" && Number.isFinite(input.netPaidByBuyer);
   const actualSlipPayout = hasCashPaid
-    ? nonNeg(input.netPaidByBuyer as number)
+    ? roundMoney(nonNeg(input.netPaidByBuyer as number))
     : expectedSlipArithmeticNet;
 
   // Positive discrepancy means buyer paid less than the slip's own math says.
   const arithmeticDiscrepancy = hasCashPaid
-    ? Math.max(0, expectedSlipArithmeticNet - actualSlipPayout)
+    ? roundMoney(Math.max(0, expectedSlipArithmeticNet - actualSlipPayout))
     : 0;
 
   const flags: AuditFlag[] = [
@@ -73,11 +82,15 @@ export function auditBuyerBill(input: BillAuditInput): BillAuditResult {
       illegalOvercharge: commissionOvercharge > 0.5 ? commissionOvercharge : 0,
       detail:
         commissionOvercharge > 0.5
-          ? `Charged ${grossAmount > 0 ? ((commissionCharged / grossAmount) * 100).toFixed(1) : "0"}% vs ${commissionCapPct}% regulated norm.`
+          ? grossAmount > 0
+            ? `Charged ${((commissionCharged / grossAmount) * 100).toFixed(1)}% vs ${commissionCapPct}% regulated norm.`
+            : `Charged ${formatINR(commissionCharged)} on ₹0 gross value (cap ${commissionCapPct}%).`
           : `Within ${commissionCapPct}% APMC/VFPCK norm.`,
       detailMl:
         commissionOvercharge > 0.5
-          ? `${commissionCapPct}% പരിധിക്കപ്പുറം ${grossAmount > 0 ? ((commissionCharged / grossAmount) * 100).toFixed(1) : "0"}% ഈടാക്കി.`
+          ? grossAmount > 0
+            ? `${commissionCapPct}% പരിധിക്കപ്പുറം ${((commissionCharged / grossAmount) * 100).toFixed(1)}% ഈടാക്കി.`
+            : `₹0 മൊത്തം തുകയിൽ ${formatINR(commissionCharged)} കമ്മീഷൻ ഈടാക്കി (പരിധി ${commissionCapPct}%).`
           : `${commissionCapPct}% നിയമാനുസൃത പരിധിക്കുള്ളിലാണ്.`,
     },
     {
@@ -133,8 +146,11 @@ export function auditBuyerBill(input: BillAuditInput): BillAuditResult {
     },
   ];
 
-  const totalIllegalOvercharge = flags.reduce((sum, f) => sum + f.illegalOvercharge, 0);
-  const expectedFairPayout = grossAmount - totalAllowedDeductions;
+  const totalIllegalOvercharge = roundMoney(
+    flags.reduce((sum, f) => sum + f.illegalOvercharge, 0)
+  );
+  const expectedFairPayout = roundMoney(Math.max(0, grossAmount - totalAllowedDeductions));
+  const hasViolation = flags.some((f) => f.severity === "violation");
 
   return {
     grossAmount,
@@ -152,7 +168,7 @@ export function auditBuyerBill(input: BillAuditInput): BillAuditResult {
     actualSlipPayout,
     arithmeticDiscrepancy,
     flags,
-    verdict: totalIllegalOvercharge > 1 ? "overcharged" : "clean",
+    verdict: hasViolation ? "overcharged" : "clean",
   };
 }
 
@@ -165,11 +181,13 @@ export function formatWhatsAppAuditReceipt(
   lang: Language
 ): string {
   const violatedFlags = result.flags.filter((f) => f.severity === "violation");
+  const safeWeight = nonNeg(input.weightKg);
+  const safeRate = nonNeg(input.agreedRatePerKg);
 
   if (lang === "ml") {
     const lines = [
       `*HarvestPool ബിൽ ഓഡിറ്റ് രസീത്*`,
-      `ഭാരം: ${formatNumber(input.weightKg)} കി.ഗ്രാം @ ${formatINR(input.agreedRatePerKg)}/kg`,
+      `ഭാരം: ${formatNumber(safeWeight)} കി.ഗ്രാം @ ${formatINR(safeRate)}/kg`,
       `മൊത്തം തുക: ${formatINR(result.grossAmount)}`,
       `----------------------------`,
       result.verdict === "overcharged"
@@ -189,7 +207,7 @@ export function formatWhatsAppAuditReceipt(
 
   const lines = [
     `*HarvestPool Bill Audit Receipt*`,
-    `Lot: ${formatNumber(input.weightKg)} kg @ ${formatINR(input.agreedRatePerKg)}/kg`,
+    `Lot: ${formatNumber(safeWeight)} kg @ ${formatINR(safeRate)}/kg`,
     `Gross Value: ${formatINR(result.grossAmount)}`,
     `----------------------------`,
     result.verdict === "overcharged"

@@ -2,13 +2,23 @@ import crypto from "crypto";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
 export function maskPhone(raw: string): string {
-  const digits = raw.replace(/\D/g, "");
+  const trimmed = (raw || "").trim();
+  if (trimmed.toLowerCase().startsWith("tg:")) {
+    const id = trimmed.slice(3).trim();
+    return id.length >= 4 ? `TG •••• ${id.slice(-4)}` : "Telegram";
+  }
+  const digits = trimmed.replace(/\D/g, "");
   if (digits.length < 4) return "Hidden";
   return `+91 ••••• ${digits.slice(-5)}`;
 }
 
 export function hashPhone(raw: string): string {
-  const normalized = (raw || "demo-farmer").replace(/\D/g, "") || raw.trim().toLowerCase();
+  const trimmed = (raw || "demo-farmer").trim();
+  if (trimmed.toLowerCase().startsWith("tg:")) {
+    const normalizedTg = `tg:${trimmed.slice(3).trim().toLowerCase()}`;
+    return crypto.createHash("sha256").update(normalizedTg).digest("hex");
+  }
+  const normalized = trimmed.replace(/\D/g, "") || trimmed.toLowerCase();
   return crypto.createHash("sha256").update(normalized).digest("hex");
 }
 
@@ -36,7 +46,8 @@ export function getSupabaseAdmin(): SupabaseClient | null {
   const key = getSupabaseSecretKey();
   if (!url || !key) return null;
 
-  const signature = `${url}:${key.slice(0, 8)}`;
+  const keyHash = crypto.createHash("sha256").update(key).digest("hex");
+  const signature = `${url}:${keyHash}`;
   if (!cachedClient || cachedKey !== signature) {
     cachedClient = createClient(url, key, {
       auth: {

@@ -32,8 +32,8 @@ interface TruckBiddingAndPoolTabProps {
   config: TruckPoolConfig;
   result: TruckPoolResult;
   lang: Language;
-  onSelectBid: (bidId: string) => Promise<void>;
-  onAddBid: (bid: Omit<TruckBid, "id">) => Promise<void>;
+  onSelectBid: (bidId: string) => Promise<boolean>;
+  onAddBid: (bid: Omit<TruckBid, "id">) => Promise<boolean>;
   onApplyLiveMarket: (payload: {
     cropId: CropId;
     mandiId?: string;
@@ -71,20 +71,28 @@ export function TruckBiddingAndPoolTab({
   const [showAddBid, setShowAddBid] = useState(false);
   const [bidForm, setBidForm] = useState(EMPTY_BID_FORM);
   const [bidError, setBidError] = useState("");
+  const [isSubmittingBid, setIsSubmittingBid] = useState(false);
   const [showBroadcast, setShowBroadcast] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [activePrintSlipId, setActivePrintSlipId] = useState<string | null>(null);
   const [syncingLive, setSyncingLive] = useState(false);
   const [syncStatus, setSyncStatus] = useState<string | null>(null);
+  const [syncFailed, setSyncFailed] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
 
   const handleSyncLiveVfpck = async () => {
     setSyncingLive(true);
     setSyncStatus(null);
+    setSyncFailed(false);
+    const matchedMandi = crop.mandis.find(
+      (m) =>
+        m.name.toLowerCase() === config.targetMandiName.toLowerCase() ||
+        m.nameMl === config.targetMandiNameMl
+    );
     const snap = await onApplyLiveMarket({
       cropId: config.cropId,
-      mandiId: "ernakulam",
+      mandiId: matchedMandi?.id ?? crop.mandis[0]?.id ?? "ernakulam",
     });
     if (snap) {
       setSyncStatus(
@@ -92,10 +100,12 @@ export function TruckBiddingAndPoolTab({
           ? `അപ്ഡേറ്റ് ചെയ്തു: ${snap.sourceLabel}`
           : `Synced: ${snap.sourceLabel}`
       );
+      setSyncFailed(false);
     } else {
       setSyncStatus(
         isMl ? "ലൈവ് നിരക്ക് ലഭ്യമായില്ല" : "Could not sync live rate"
       );
+      setSyncFailed(true);
     }
     setSyncingLive(false);
   };
@@ -109,18 +119,25 @@ export function TruckBiddingAndPoolTab({
   }, []);
 
   const copyText = async (text: string, key: string) => {
+    let ok = false;
     try {
       await navigator.clipboard.writeText(text);
+      ok = true;
     } catch {
-      const area = document.createElement("textarea");
-      area.value = text;
-      area.style.position = "fixed";
-      area.style.opacity = "0";
-      document.body.appendChild(area);
-      area.select();
-      document.execCommand("copy");
-      document.body.removeChild(area);
+      try {
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(area);
+      } catch {
+        ok = false;
+      }
     }
+    if (!ok) return;
     setCopiedKey(key);
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
@@ -130,14 +147,15 @@ export function TruckBiddingAndPoolTab({
 
   const batchBroadcastText = useMemo(() => {
     const header = isMl
-      ? `HarvestPool ${isMl ? crop.nameMl : crop.name} ട്രക്ക് പൂൾ (${formatNumber(result.totalWeightKg)} kg · ${formatINR(result.pooledFreightPerKg, 2)}/kg)`
+      ? `HarvestPool ${crop.nameMl} ട്രക്ക് പൂൾ -> ${config.targetMandiNameMl} (${formatNumber(result.totalWeightKg)} kg · ${formatINR(result.pooledFreightPerKg, 2)}/kg)`
       : `HarvestPool ${crop.name} Truck Pool -> ${config.targetMandiName} (${formatNumber(result.totalWeightKg)} kg · ${formatINR(result.pooledFreightPerKg, 2)}/kg)`;
-    const lines = result.slips.map(
-      (s) =>
-        `${s.name} (${formatNumber(s.weightKg)}kg ${s.grade}): ${formatINR(Math.round(s.netPayout))} (+${formatINR(Math.round(s.extraProfitVsBroker))})`
-    );
+    const lines = result.slips.map((s) => {
+      const gain = Math.round(s.extraProfitVsBroker) || 0;
+      const gainText = `${gain >= 0 ? "+" : ""}${formatINR(gain)}`;
+      return `${s.name} (${formatNumber(s.weightKg)}kg ${s.grade}): ${formatINR(Math.round(s.netPayout) || 0)} (${gainText})`;
+    });
     return [header, ...lines].join("\n");
-  }, [config.targetMandiName, crop.name, crop.nameMl, isMl, result]);
+  }, [config.targetMandiName, config.targetMandiNameMl, crop.name, crop.nameMl, isMl, result]);
 
   const activePrintSlip = useMemo(
     () => result.slips.find((s) => s.entryId === activePrintSlipId) ?? null,
@@ -146,6 +164,7 @@ export function TruckBiddingAndPoolTab({
 
   const handleAddBidSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmittingBid) return;
     const capacityKg = Number(bidForm.capacityKg);
     const quotedHireCost = Number(bidForm.quotedHireCost);
     if (!bidForm.operatorName.trim() || !bidForm.vehicleName.trim()) {
@@ -156,17 +175,30 @@ export function TruckBiddingAndPoolTab({
       setBidError(isMl ? "ശരിയായ ശേഷിയും തുകയും നൽകുക." : "Enter valid capacity and hire cost.");
       return;
     }
-    await onAddBid({
-      operatorName: bidForm.operatorName.trim(),
-      vehicleName: bidForm.vehicleName.trim(),
-      capacityKg,
-      quotedHireCost,
-      etaLabel: bidForm.etaLabel.trim() || "Tomorrow 6:00 AM",
-      contactPhone: bidForm.contactPhone.trim() || "+91 98470 55199",
-    });
-    setBidForm(EMPTY_BID_FORM);
+    setIsSubmittingBid(true);
     setBidError("");
-    setShowAddBid(false);
+    try {
+      const ok = await onAddBid({
+        operatorName: bidForm.operatorName.trim(),
+        vehicleName: bidForm.vehicleName.trim(),
+        capacityKg,
+        quotedHireCost,
+        etaLabel: bidForm.etaLabel.trim() || "Tomorrow 6:00 AM",
+        contactPhone: bidForm.contactPhone.trim() || "+91 98470 55199",
+      });
+      if (ok === false) {
+        setBidError(
+          isMl
+            ? "ബിഡ് സേവ് ചെയ്യാനായില്ല. വീണ്ടും ശ്രമിക്കുക."
+            : "Could not save bid. Please try again."
+        );
+        return;
+      }
+      setBidForm(EMPTY_BID_FORM);
+      setShowAddBid(false);
+    } finally {
+      setIsSubmittingBid(false);
+    }
   };
 
   return (
@@ -186,7 +218,12 @@ export function TruckBiddingAndPoolTab({
             </span>
           </div>
           {syncStatus ? (
-            <div className="text-xs font-medium text-[#14532D]">{syncStatus}</div>
+            <div
+              role={syncFailed ? "alert" : "status"}
+              className={`text-xs font-medium ${syncFailed ? "text-[#991B1B]" : "text-[#14532D]"}`}
+            >
+              {syncStatus}
+            </div>
           ) : null}
         </div>
         <button
@@ -256,10 +293,14 @@ export function TruckBiddingAndPoolTab({
           </div>
           <button
             type="button"
-            onClick={() => setShowAddBid((prev) => !prev)}
+            aria-expanded={showAddBid}
+            onClick={() => {
+              setShowAddBid((prev) => !prev);
+              setBidError("");
+            }}
             className="inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-[38px] px-3.5 rounded-lg border border-[#D5CEC0] bg-white text-sm font-medium text-[#1A1A17] hover:bg-[#F2EFE8] active:scale-[0.98] cursor-pointer"
           >
-            <Plus className="h-4 w-4" strokeWidth={1.75} />
+            <Plus className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
             {isMl ? "ബിഡ് ചേർക്കുക" : "Add Bid"}
           </button>
         </div>
@@ -273,45 +314,71 @@ export function TruckBiddingAndPoolTab({
               <input
                 type="text"
                 placeholder={isMl ? "ഓപ്പറേറ്റർ പേര്" : "Operator name"}
+                aria-label={isMl ? "ഓപ്പറേറ്റർ പേര്" : "Operator name"}
                 value={bidForm.operatorName}
-                onChange={(e) => setBidForm((p) => ({ ...p, operatorName: e.target.value }))}
+                onChange={(e) => {
+                  setBidForm((p) => ({ ...p, operatorName: e.target.value }));
+                  if (bidError) setBidError("");
+                }}
                 className="min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17]"
               />
               <input
                 type="text"
                 placeholder={isMl ? "വാഹനം (ഉദാ: Eicher 3T)" : "Vehicle (e.g. Eicher 3T)"}
+                aria-label={isMl ? "വാഹനത്തിന്റെ പേര്" : "Vehicle name"}
                 value={bidForm.vehicleName}
-                onChange={(e) => setBidForm((p) => ({ ...p, vehicleName: e.target.value }))}
+                onChange={(e) => {
+                  setBidForm((p) => ({ ...p, vehicleName: e.target.value }));
+                  if (bidError) setBidError("");
+                }}
                 className="min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17]"
               />
               <input
                 type="number"
                 inputMode="numeric"
+                min={100}
                 placeholder={isMl ? "ശേഷി (kg)" : "Capacity (kg)"}
+                aria-label={isMl ? "ശേഷി (kg)" : "Truck capacity in kg"}
                 value={bidForm.capacityKg}
-                onChange={(e) => setBidForm((p) => ({ ...p, capacityKg: e.target.value }))}
+                onChange={(e) => {
+                  setBidForm((p) => ({ ...p, capacityKg: e.target.value }));
+                  if (bidError) setBidError("");
+                }}
                 className="min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
               />
               <input
                 type="number"
                 inputMode="numeric"
+                min={100}
                 placeholder={isMl ? "വാടക (₹)" : "Quoted hire (₹)"}
+                aria-label={isMl ? "വാടക (₹)" : "Quoted hire cost in rupees"}
                 value={bidForm.quotedHireCost}
-                onChange={(e) => setBidForm((p) => ({ ...p, quotedHireCost: e.target.value }))}
+                onChange={(e) => {
+                  setBidForm((p) => ({ ...p, quotedHireCost: e.target.value }));
+                  if (bidError) setBidError("");
+                }}
                 className="min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
               />
             </div>
-            {bidError ? <p className="text-xs font-medium text-[#991B1B]">{bidError}</p> : null}
+            {bidError ? (
+              <p className="text-xs font-medium text-[#991B1B]" role="alert">
+                {bidError}
+              </p>
+            ) : null}
             <div className="flex gap-2">
               <button
                 type="submit"
-                className="min-h-[44px] sm:min-h-[38px] px-4 rounded-lg bg-[#14532D] text-white text-sm font-medium active:scale-[0.98] cursor-pointer"
+                disabled={isSubmittingBid}
+                className="min-h-[44px] sm:min-h-[38px] px-4 rounded-lg bg-[#14532D] text-white text-sm font-medium active:scale-[0.98] disabled:opacity-60 cursor-pointer"
               >
                 {isMl ? "സേവ്" : "Save Bid"}
               </button>
               <button
                 type="button"
-                onClick={() => setShowAddBid(false)}
+                onClick={() => {
+                  setShowAddBid(false);
+                  setBidError("");
+                }}
                 className="min-h-[44px] sm:min-h-[38px] px-4 rounded-lg bg-[#F2EFE8] text-[#1A1A17] text-sm font-medium active:scale-[0.98] cursor-pointer"
               >
                 {isMl ? "റദ്ദാക്കുക" : "Cancel"}
@@ -400,10 +467,11 @@ export function TruckBiddingAndPoolTab({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              aria-expanded={showBroadcast}
               onClick={() => setShowBroadcast((prev) => !prev)}
               className="inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-[38px] px-3.5 rounded-lg bg-[#14532D] text-white text-xs sm:text-sm font-medium active:scale-[0.98] cursor-pointer"
             >
-              <Send className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <Send className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
               {isMl ? "എല്ലാവർക്കും അയക്കുക" : "Broadcast All"}
             </button>
 
@@ -484,70 +552,86 @@ export function TruckBiddingAndPoolTab({
               </tr>
             </thead>
             <tbody className="divide-y divide-[#F2EFE8]">
-              {result.slips.map((slip) => {
-                const waText = formatWhatsAppPayoutSlip(slip, config, lang);
-                const copyId = `slip-${slip.entryId}`;
-                return (
-                  <tr key={slip.entryId} className="bg-white">
-                    <td className="px-4 py-3 sm:px-5">
-                      <div className="text-sm font-medium text-[#1A1A17]">{slip.name}</div>
-                      <div className="text-xs text-[#57534E] tabular-nums">
-                        {formatNumber(slip.weightKg)} kg · {isMl ? "ഗ്രേഡ്" : "Grade"} {slip.grade} ·{" "}
-                        {slip.channel === "whatsapp" ? "WhatsApp" : isMl ? "നേരിട്ട്" : "Walk-in"}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 hidden md:table-cell text-xs text-[#57534E] tabular-nums">
-                      {formatINR(slip.grossPayout)} − {formatINR(slip.freightShare)} − {formatINR(slip.apmcFee)}
-                    </td>
-                    <td className="px-4 py-3 tabular-nums">
-                      <div className="text-sm font-semibold text-[#1A1A17]">
-                        {formatINR(Math.round(slip.netPayout))}
-                      </div>
-                      <div className="text-xs font-medium text-[#14532D]">
-                        +{formatINR(Math.round(slip.extraProfitVsBroker))} vs broker
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 sm:px-5">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <a
-                          href={buildWhatsAppShareUrl(waText)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          aria-label={`Share ${slip.name} slip on WhatsApp`}
-                          className="inline-flex items-center gap-1 min-h-[44px] sm:min-h-[34px] px-2.5 rounded-lg bg-[#14532D] text-white text-xs font-medium active:scale-[0.98]"
+              {result.slips.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="px-5 py-8 text-center text-sm text-[#57534E]">
+                    {isMl
+                      ? "ഈ ട്രക്കിൽ ഇതുവരെ കർഷകരെ ചേർത്തിട്ടില്ല."
+                      : "No farmers in this truck pool yet."}
+                  </td>
+                </tr>
+              ) : (
+                result.slips.map((slip) => {
+                  const waText = formatWhatsAppPayoutSlip(slip, config, lang);
+                  const copyId = `slip-${slip.entryId}`;
+                  const gainRounded = Math.round(slip.extraProfitVsBroker) || 0;
+                  return (
+                    <tr key={slip.entryId} className="bg-white">
+                      <td className="px-4 py-3 sm:px-5">
+                        <div className="text-sm font-medium text-[#1A1A17]">{slip.name}</div>
+                        <div className="text-xs text-[#57534E] tabular-nums">
+                          {formatNumber(slip.weightKg)} kg · {isMl ? "ഗ്രേഡ്" : "Grade"} {slip.grade} ·{" "}
+                          {slip.channel === "whatsapp" ? "WhatsApp" : isMl ? "നേരിട്ട്" : "Walk-in"}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 hidden md:table-cell text-xs text-[#57534E] tabular-nums whitespace-nowrap">
+                        {formatINR(slip.grossPayout)} − {formatINR(slip.freightShare)} − {formatINR(slip.apmcFee)}
+                      </td>
+                      <td className="px-4 py-3 tabular-nums whitespace-nowrap">
+                        <div className="text-sm font-semibold text-[#1A1A17]">
+                          {formatINR(Math.round(slip.netPayout) || 0)}
+                        </div>
+                        <div
+                          className={`text-xs font-medium ${
+                            gainRounded < 0 ? "text-[#991B1B]" : "text-[#14532D]"
+                          }`}
                         >
-                          <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.75} />
-                          <span className="hidden sm:inline">WA</span>
-                        </a>
-                        <button
-                          type="button"
-                          onClick={() => void copyText(waText, copyId)}
-                          aria-label={`Copy ${slip.name} slip`}
-                          className="inline-flex items-center min-h-[44px] sm:min-h-[34px] px-2.5 rounded-lg bg-[#F2EFE8] text-[#1A1A17] active:scale-[0.98] cursor-pointer"
-                        >
-                          {copiedKey === copyId ? (
-                            <Check className="h-3.5 w-3.5 text-[#14532D]" />
-                          ) : (
-                            <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setActivePrintSlipId((prev) =>
-                              prev === slip.entryId ? null : slip.entryId
-                            )
-                          }
-                          aria-label={`Print counter slip for ${slip.name}`}
-                          className="inline-flex items-center min-h-[44px] sm:min-h-[34px] px-2.5 rounded-lg bg-[#F2EFE8] text-[#1A1A17] active:scale-[0.98] cursor-pointer"
-                        >
-                          <Printer className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
+                          {gainRounded >= 0 ? "+" : ""}
+                          {formatINR(gainRounded)} {isMl ? "vs ബ്രോക്കർ" : "vs broker"}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 sm:px-5">
+                        <div className="flex items-center justify-end gap-1.5">
+                          <a
+                            href={buildWhatsAppShareUrl(waText)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label={`Share ${slip.name} slip on WhatsApp`}
+                            className="inline-flex items-center gap-1 min-h-[44px] sm:min-h-[34px] px-2.5 rounded-lg bg-[#14532D] text-white text-xs font-medium active:scale-[0.98]"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            <span className="hidden sm:inline">WA</span>
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => void copyText(waText, copyId)}
+                            aria-label={`Copy ${slip.name} slip`}
+                            className="inline-flex items-center min-h-[44px] sm:min-h-[34px] px-2.5 rounded-lg bg-[#F2EFE8] text-[#1A1A17] active:scale-[0.98] cursor-pointer"
+                          >
+                            {copiedKey === copyId ? (
+                              <Check className="h-3.5 w-3.5 text-[#14532D]" aria-hidden="true" />
+                            ) : (
+                              <Copy className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setActivePrintSlipId((prev) =>
+                                prev === slip.entryId ? null : slip.entryId
+                              )
+                            }
+                            aria-label={`Print counter slip for ${slip.name}`}
+                            className="inline-flex items-center min-h-[44px] sm:min-h-[34px] px-2.5 rounded-lg bg-[#F2EFE8] text-[#1A1A17] active:scale-[0.98] cursor-pointer"
+                          >
+                            <Printer className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
             </tbody>
           </table>
         </div>
@@ -555,18 +639,18 @@ export function TruckBiddingAndPoolTab({
 
       {/* Printable Counter Slip (rendered outside .no-print so window.print() works cleanly) */}
       {activePrintSlip ? (
-        <section className="bg-white border border-[#E5E0D5] rounded-xl p-4 sm:p-5 space-y-3">
+        <section className="bg-white border border-[#E5E0D5] rounded-xl p-4 sm:p-5 space-y-3 print:border-0 print:p-0 print:rounded-none">
           <div className="no-print flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-[#1A1A17]">
               {isMl ? "പ്രിന്റ് സ്ലിപ്പ്" : "Counter Slip"} — {activePrintSlip.name}
             </h3>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <button
                 type="button"
                 onClick={() => window.print()}
                 className="inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-[36px] px-3 rounded-lg bg-[#14532D] text-white text-xs font-medium active:scale-[0.98] cursor-pointer"
               >
-                <Printer className="h-3.5 w-3.5" />
+                <Printer className="h-3.5 w-3.5" aria-hidden="true" />
                 {isMl ? "പ്രിന്റ്" : "Print"}
               </button>
               <button
@@ -579,7 +663,7 @@ export function TruckBiddingAndPoolTab({
                 }
                 className="inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-[36px] px-3 rounded-lg bg-[#F2EFE8] text-[#1A1A17] text-xs font-medium active:scale-[0.98] cursor-pointer"
               >
-                <Copy className="h-3.5 w-3.5" />
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                 {copiedKey === `sms-${activePrintSlip.entryId}`
                   ? isMl
                     ? "പകർത്തി"
@@ -587,6 +671,13 @@ export function TruckBiddingAndPoolTab({
                   : isMl
                     ? "SMS പകർത്തുക"
                     : "Copy SMS"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActivePrintSlipId(null)}
+                className="inline-flex items-center min-h-[44px] sm:min-h-[36px] px-3 rounded-lg border border-[#D5CEC0] bg-white text-[#57534E] text-xs font-medium active:scale-[0.98] cursor-pointer"
+              >
+                {isMl ? "അടയ്ക്കുക" : "Close"}
               </button>
             </div>
           </div>

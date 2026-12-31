@@ -2,7 +2,20 @@ import { NextResponse } from "next/server";
 import { listBillAuditsAsync, saveBillAuditAsync } from "@/lib/db/repository";
 import type { FarmerChannel } from "@/types/harvestpool";
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function boundedNumber(value: unknown, min: number, max: number): number | null {
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === "boolean" ||
+    Array.isArray(value) ||
+    (typeof value === "string" && value.trim() === "")
+  ) {
+    return null;
+  }
   const num = Number(value);
   if (!Number.isFinite(num) || num < min || num > max) return null;
   return num;
@@ -20,7 +33,11 @@ export async function GET() {
 export async function POST(request: Request) {
   let body: Record<string, unknown> = {};
   try {
-    body = (await request.json()) as Record<string, unknown>;
+    const parsed: unknown = await request.json();
+    if (!isPlainObject(parsed)) {
+      return NextResponse.json({ error: "JSON body must be an object" }, { status: 400 });
+    }
+    body = parsed;
   } catch {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }

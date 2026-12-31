@@ -1,11 +1,26 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { BILL_AUDIT_PRESETS } from "@/constants/apmc-rules";
 import { CROP_PRESETS, DEFAULT_TOMATO_POOL } from "@/constants/crops-and-mandis";
-import { auditBuyerBill } from "@/lib/finance/auditor";
+import { UI_COPY, formatINR, formatNumber } from "@/constants/translations";
+import { auditBuyerBill, formatWhatsAppAuditReceipt } from "@/lib/finance/auditor";
 import { calculateBreakeven } from "@/lib/finance/breakeven";
 import { evaluateMarketPulse } from "@/lib/finance/market-pulse";
-import { calculateTruckPool, evaluateTruckBids } from "@/lib/finance/truck-pool";
-import { resetPoolState } from "@/lib/store/pool-store";
+import {
+  calculateTruckPool,
+  evaluateTruckBids,
+  formatPrintableCounterSlip,
+  formatWhatsAppPayoutSlip,
+} from "@/lib/finance/truck-pool";
+import {
+  addExistingFarmerToPool,
+  getBotSession,
+  listBillAudits,
+  resetPoolState,
+  saveBillAudit,
+  setBotSession,
+  updateFarmerRecord,
+  updatePoolConfig,
+} from "@/lib/store/pool-store";
 import {
   createFarmerAsync,
   deleteFarmerAsync,
@@ -398,6 +413,198 @@ describe("Telegram bot formatting helpers", () => {
     expect(rows).toHaveLength(3);
     expect(rows[0]).toHaveLength(2);
     expect(rows[1]).toHaveLength(1);
+    expect(rows[2][0].callback_data).toBeDefined();
     expect(Buffer.byteLength(rows[2][0].callback_data, "utf8")).toBeLessThanOrEqual(64);
+  });
+});
+
+describe("Edge-case hardening & regression tests", () => {
+  it("keeps bill audit verdict consistent with violation flags and clamps extreme inputs", () => {
+    // Commission overcharged by ₹0.80 (> 0.5 flag threshold, < 1 previous verdict threshold)
+    const tinyViolation = auditBuyerBill({
+      weightKg: 400,
+      agreedRatePerKg: 32,
+      commissionCharged: 256.8,
+      moistureCutKg: 0,
+      handlingFeesCharged: 0,
+      commissionCapPct: 2,
+    });
+    expect(tinyViolation.flags.find((f) => f.id === "commission")?.severity).toBe("violation");
+    expect(tinyViolation.verdict).toBe("overcharged");
+
+    // Commission cap > 100 and tiny lot with minimum ₹50 handling allowance
+    const clamped = auditBuyerBill({
+      weightKg: 1,
+      agreedRatePerKg: 10,
+      commissionCharged: 0,
+      moistureCutKg: 0,
+      handlingFeesCharged: 0,
+      commissionCapPct: 500,
+    });
+    expect(clamped.commissionCapPct).toBe(100);
+    expect(clamped.expectedFairPayout).toBe(0);
+    expect(clamped.expectedSlipArithmeticNet).toBe(10);
+
+    // Zero gross value with positive commission gives accurate detail message
+    const zeroGross = auditBuyerBill({
+      weightKg: 0,
+      agreedRatePerKg: 0,
+      commissionCharged: 100,
+      moistureCutKg: 0,
+      handlingFeesCharged: 0,
+    });
+    expect(zeroGross.verdict).toBe("overcharged");
+    expect(zeroGross.flags.find((f) => f.id === "commission")?.detail).toContain("₹0 gross value");
+
+    // Receipt sanitizes negative/NaN inputs
+    const receipt = formatWhatsAppAuditReceipt(
+      zeroGross,
+      {
+        weightKg: -10,
+        agreedRatePerKg: Number.NaN,
+        commissionCharged: 100,
+        moistureCutKg: 0,
+        handlingFeesCharged: 0,
+      },
+      "en"
+    );
+    expect(receipt).toContain("Lot: 0 kg @ ₹0/kg");
+  });
+
+  it("treats zero broker rate with zero cost as red in breakeven", () => {
+    const result = calculateBreakeven({
+      cropId: "tomato",
+      yieldKg: 400,
+      seeds: 0,
+      fertilizer: 0,
+      labor: 0,
+      other: 0,
+      localBrokerRatePerKg: 0,
+      bestMandiRatePerKg: 32,
+      cityRetailRatePerKg: 60,
+    });
+    expect(result.trafficLight).toBe("red");
+  });
+
+  it("clamps extreme APMC fee percentages in market pulse and truck pool", () => {
+    const pulse = evaluateMarketPulse({
+      cropId: "tomato",
+      yieldKg: 400,
+      grade: "A",
+      localBrokerRatePerKg: 18,
+      cityRetailRatePerKg: 60,
+      mandis: [{ ...CROP_PRESETS.tomato.mandis[0], apmcFeePct: 250 }],
+      pooledFreightPerKg: 1.5,
+    });
+    expect(pulse.evaluations[0].apmcFeePct).toBe(100);
+    expect(pulse.evaluations[0].pooledApmcFee).toBe(pulse.evaluations[0].grossPayout);
+
+    const pool = calculateTruckPool({
+      ...DEFAULT_TOMATO_POOL,
+      apmcFeePct: 250,
+    });
+    expect(pool.totalApmcFees).toBe(pool.totalGrossPayout);
+  });
+
+  it("rejects zero-capacity truck bids and uses selected bid hire cost in payout slips", () => {
+    const evals = evaluateTruckBids(
+      [
+        {
+          id: "zero-cap",
+          operatorName: "Invalid",
+          vehicleName: "None",
+          capacityKg: 0,
+          quotedHireCost: 500,
+          etaLabel: "Now",
+          contactPhone: "+91 98470 00000",
+        },
+      ],
+      0
+    );
+    expect(evals[0].fitsCurrentLoad).toBe(false);
+    expect(evals[0].isLowestFitting).toBe(false);
+
+    const staleConfig = {
+      ...DEFAULT_TOMATO_POOL,
+      truckHireCost: 9999,
+      localBrokerRatePerKg: 60,
+    };
+    const pool = calculateTruckPool(staleConfig);
+    const slip = pool.slips[0];
+    const waSlip = formatWhatsAppPayoutSlip(slip, staleConfig, "en");
+    const counterSlip = formatPrintableCounterSlip(slip, staleConfig, "en");
+
+    // Selected bid (₹3,500) must be shown instead of stale config.truckHireCost (₹9,999)
+    expect(waSlip).toContain("₹3,500");
+    expect(waSlip).not.toContain("₹9,999");
+    // Negative gain vs broker must never render "+-"
+    expect(waSlip).not.toContain("+-");
+    expect(counterSlip).not.toContain("+-");
+    expect(waSlip).toContain("DIFF VS BROKER: -₹");
+  });
+
+  it("keeps pool-store mutations sanitized, synced across multiple entries, and isolated on reset", () => {
+    // Add a second lot for farmer-1 and verify updateFarmerRecord syncs both
+    addExistingFarmerToPool("farmer-1", 100, "B");
+    const updated = updateFarmerRecord("farmer-1", { name: "Ramesh Updated", village: "Tirur" });
+    expect(updated).not.toBeNull();
+    const rameshEntries = updated!.config.entries.filter((e) => e.farmerId === "farmer-1");
+    expect(rameshEntries).toHaveLength(2);
+    expect(rameshEntries.every((e) => e.name === "Ramesh Updated" && e.village === "Tirur")).toBe(
+      true
+    );
+
+    // updatePoolConfig ignores invalid/negative values and clamps apmcFeePct
+    const cfg = updatePoolConfig({
+      gradeARatePerKg: Number.NaN,
+      apmcFeePct: 180,
+      truckHireCost: -500,
+    });
+    expect(cfg.config.gradeARatePerKg).toBe(32);
+    expect(cfg.config.apmcFeePct).toBe(100);
+    expect(cfg.config.truckHireCost).toBe(3500);
+
+    // listBillAudits deep-clones flags
+    const firstRead = listBillAudits();
+    firstRead.audits[0].flags[0].title = "Mutated";
+    expect(listBillAudits().audits[0].flags[0].title).not.toBe("Mutated");
+
+    // saveBillAudit sanitizes numeric fields
+    const saved = saveBillAudit({
+      weightKg: -50,
+      agreedRatePerKg: Number.NaN,
+      commissionCharged: -10,
+      moistureCutKg: 0,
+      handlingFeesCharged: 0,
+      netPaidByBuyer: -100,
+    });
+    expect(saved.audit.weightKg).toBe(0);
+    expect(saved.audit.agreedRatePerKg).toBe(0);
+    expect(saved.audit.commissionCharged).toBe(0);
+    expect(saved.audit.netPaidByBuyer).toBe(0);
+
+    // resetPoolState clears bot sessions
+    setBotSession("leak-check", { language: "ml", flow: "pool_grade", weightKg: 200 });
+    resetPoolState();
+    const afterReset = getBotSession("leak-check");
+    expect(afterReset.language).toBe("en");
+    expect(afterReset.flow).toBe("idle");
+  });
+
+  it("formats INR/numbers without -0 and keeps bilingual UI_COPY keys aligned", () => {
+    expect(formatINR(-0.001, 0)).toBe("₹0");
+    expect(formatNumber(-0.001, 0)).toBe("0");
+    expect(() => formatINR(123.456, -2)).not.toThrow();
+    expect(() => formatNumber(123.456, 99)).not.toThrow();
+
+    const collectKeys = (obj: Record<string, unknown>, prefix = ""): string[] =>
+      Object.entries(obj).flatMap(([k, v]) => {
+        const key = prefix ? `${prefix}.${k}` : k;
+        return v && typeof v === "object" && !Array.isArray(v)
+          ? collectKeys(v as Record<string, unknown>, key)
+          : [key];
+      });
+
+    expect(collectKeys(UI_COPY.en).sort()).toEqual(collectKeys(UI_COPY.ml).sort());
   });
 });

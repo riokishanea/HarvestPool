@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { NextResponse } from "next/server";
-import { getPoolStateAsync } from "@/lib/db/repository";
+import { getPoolStateAsync, resetBotSessionAsync } from "@/lib/db/repository";
 import { maskPhone } from "@/lib/db/supabase";
 import {
   buildTwiMLResponse,
@@ -23,14 +23,27 @@ function verifyMetaSignature(rawBody: string, header: string | null, secret: str
   return safeEqual(header, expected);
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function getPublicRequestUrl(request: Request): string {
   const rawHost = request.headers.get("x-forwarded-host");
   if (!rawHost) return request.url;
   const forwardedHost = rawHost.split(",")[0].trim();
-  const rawProto = request.headers.get("x-forwarded-proto") || "https";
-  const proto = rawProto.split(",")[0].trim() || "https";
+  if (!forwardedHost || /[\s/@\\]/.test(forwardedHost)) return request.url;
+  const rawProto = (request.headers.get("x-forwarded-proto") || "https").split(",")[0].trim();
+  const proto = rawProto === "http" ? "http" : "https";
   const parsed = new URL(request.url);
   return `${proto}://${forwardedHost}${parsed.pathname}${parsed.search}`;
+}
+
+function sanitizeSimulatorPhone(raw: unknown): string {
+  const cleaned =
+    typeof raw === "string"
+      ? raw.trim().replace(/^(?:tg|whatsapp):/i, "").trim().slice(0, 40)
+      : "";
+  return cleaned || "demo-farmer";
 }
 
 function verifyTwilioSignature(
@@ -97,6 +110,8 @@ export async function POST(request: Request) {
         console.warn("Invalid Twilio signature for URL:", publicUrl);
         return new Response("Invalid Twilio signature", { status: 403 });
       }
+    } else if (process.env.NODE_ENV === "production") {
+      console.warn("TWILIO_AUTH_TOKEN is not set; Twilio webhook signature check skipped.");
     }
     const from = (form.get("From") || "twilio-farmer").slice(0, 40);
     const body = (form.get("Body") || "").slice(0, 200);
@@ -127,7 +142,11 @@ export async function POST(request: Request) {
 
   let bodyJson: Record<string, unknown> = {};
   try {
-    bodyJson = JSON.parse(rawBody) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(rawBody);
+    if (!isPlainObject(parsed)) {
+      return NextResponse.json({ error: "JSON payload must be an object" }, { status: 400 });
+    }
+    bodyJson = parsed;
   } catch {
     return NextResponse.json({ error: "Invalid JSON payload" }, { status: 400 });
   }
@@ -140,6 +159,8 @@ export async function POST(request: Request) {
       if (!verifyMetaSignature(rawBody, sig, appSecret)) {
         return NextResponse.json({ error: "Invalid signature" }, { status: 403 });
       }
+    } else if (process.env.NODE_ENV === "production") {
+      console.warn("WHATSAPP_APP_SECRET is not set; Meta webhook signature check skipped.");
     }
 
     const entries = Array.isArray(bodyJson.entry) ? bodyJson.entry : [];
@@ -155,6 +176,12 @@ export async function POST(request: Request) {
     }
 
     const rawFrom = String(msg.from || "meta-farmer").slice(0, 40);
+    const contacts = Array.isArray(value.contacts) ? value.contacts : [];
+    const firstContact = contacts[0] as Record<string, unknown> | undefined;
+    const profile = firstContact?.profile as Record<string, unknown> | undefined;
+    const profileName =
+      typeof profile?.name === "string" ? profile.name.trim().slice(0, 60) || undefined : undefined;
+
     const textObj = msg.text as Record<string, unknown> | undefined;
     const interactive = msg.interactive as Record<string, unknown> | undefined;
     const btnReply = interactive?.button_reply as Record<string, unknown> | undefined;
@@ -163,83 +190,116 @@ export async function POST(request: Request) {
       textObj?.body || btnReply?.id || btnReply?.title || listReply?.id || ""
     ).slice(0, 200);
 
-    const reply = await processWhatsAppMessageAsync({
-      phone: rawFrom,
-      text,
-    });
+    try {
+      const reply = await processWhatsAppMessageAsync({
+        phone: rawFrom,
+        text,
+        profileName,
+      });
 
-    const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
-    const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
-    if (accessToken && phoneNumberId) {
-      try {
-        const useInteractiveButtons =
-          reply.quickReplies.length >= 1 && reply.quickReplies.length <= 3;
-
-        const outboundPayload = useInteractiveButtons
-          ? {
-              messaging_product: "whatsapp",
-              to: rawFrom,
-              type: "interactive",
-              interactive: {
-                type: "button",
-                body: { text: reply.text.slice(0, 1024) },
-                action: {
-                  buttons: reply.quickReplies.map((qr) => ({
-                    type: "reply",
-                    reply: {
-                      id: qr.value.slice(0, 256),
-                      title: qr.label.slice(0, 20),
-                    },
-                  })),
-                },
+      const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
+      const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+      if (accessToken && phoneNumberId) {
+        try {
+          const seenIds = new Set<string>();
+          const buttons = reply.quickReplies
+            .map((qr) => ({
+              type: "reply",
+              reply: {
+                id: qr.value.trim().slice(0, 256),
+                title: qr.label.trim().slice(0, 20),
               },
+            }))
+            .filter((b) => {
+              if (!b.reply.id || !b.reply.title || seenIds.has(b.reply.id)) return false;
+              seenIds.add(b.reply.id);
+              return true;
+            });
+
+          const useInteractiveButtons =
+            reply.quickReplies.length >= 1 &&
+            reply.quickReplies.length <= 3 &&
+            buttons.length === reply.quickReplies.length;
+
+          const outboundPayload = useInteractiveButtons
+            ? {
+                messaging_product: "whatsapp",
+                to: rawFrom,
+                type: "interactive",
+                interactive: {
+                  type: "button",
+                  body: { text: reply.text.slice(0, 1024) },
+                  action: { buttons },
+                },
+              }
+            : {
+                messaging_product: "whatsapp",
+                to: rawFrom,
+                type: "text",
+                text: { body: formatWhatsAppPlainTextReply(reply).slice(0, 4096) },
+              };
+
+          const metaRes = await fetch(
+            `https://graph.facebook.com/v21.0/${encodeURIComponent(phoneNumberId)}/messages`,
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                "Content-Type": "application/json",
+              },
+              signal: AbortSignal.timeout(8000),
+              body: JSON.stringify(outboundPayload),
             }
-          : {
-              messaging_product: "whatsapp",
-              to: rawFrom,
-              type: "text",
-              text: { body: formatWhatsAppPlainTextReply(reply).slice(0, 4096) },
-            };
-
-        await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(outboundPayload),
-        });
-      } catch (err) {
-        console.error("Meta Cloud API outbound send error:", err);
+          );
+          if (!metaRes.ok) {
+            console.warn("Meta Cloud API outbound send status:", metaRes.status);
+          }
+        } catch (err) {
+          console.error("Meta Cloud API outbound send error:", err);
+        }
       }
-    }
 
-    return NextResponse.json({ ok: true, reply });
+      return NextResponse.json({ ok: true, reply });
+    } catch (err) {
+      console.error("Meta webhook processing error:", err);
+      return NextResponse.json({ error: "Webhook processing failed" }, { status: 500 });
+    }
   }
 
   // 3. Built-in Simulator JSON
-  const phone =
-    typeof bodyJson.phone === "string" ? bodyJson.phone.slice(0, 40) : "demo-farmer";
-  const text =
-    typeof bodyJson.text === "string" ? bodyJson.text.slice(0, 200) : "menu";
+  const phone = sanitizeSimulatorPhone(bodyJson.phone);
   const language: Language | undefined =
     bodyJson.language === "ml" || bodyJson.language === "en"
       ? bodyJson.language
       : undefined;
 
-  const reply = await processWhatsAppMessageAsync({ phone, text, language });
-  const poolState = await getPoolStateAsync();
-  const maskedPool = {
-    ...poolState,
-    config: {
-      ...poolState.config,
-      entries: poolState.config.entries.map((e) => ({ ...e, phone: maskPhone(e.phone) })),
-    },
-    result: {
-      ...poolState.result,
-      slips: poolState.result.slips.map((s) => ({ ...s, phone: maskPhone(s.phone) })),
-    },
-  };
+  try {
+    if (bodyJson.action === "reset") {
+      await resetBotSessionAsync(phone, language);
+      const reply = await processWhatsAppMessageAsync({ phone, text: "menu", language });
+      return NextResponse.json({ ok: true, reset: true, reply });
+    }
 
-  return NextResponse.json({ reply, pool: maskedPool });
+    const text =
+      typeof bodyJson.text === "string" ? bodyJson.text.slice(0, 200) : "menu";
+
+    const reply = await processWhatsAppMessageAsync({ phone, text, language });
+    const poolState = await getPoolStateAsync();
+    const maskedPool = {
+      ...poolState,
+      config: {
+        ...poolState.config,
+        entries: poolState.config.entries.map((e) => ({ ...e, phone: maskPhone(e.phone) })),
+      },
+      result: {
+        ...poolState.result,
+        slips: poolState.result.slips.map((s) => ({ ...s, phone: maskPhone(s.phone) })),
+      },
+    };
+
+    return NextResponse.json({ reply, pool: maskedPool });
+  } catch (err) {
+    console.error("Simulator webhook processing error:", err);
+    return NextResponse.json({ error: "Webhook processing failed" }, { status: 500 });
+  }
 }

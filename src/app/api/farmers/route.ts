@@ -8,6 +8,10 @@ import {
 } from "@/lib/db/repository";
 import type { CropId, FarmerChannel, QualityGrade } from "@/types/harvestpool";
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function cleanStr(value: unknown, fallback: string, maxLen = 80): string {
   if (typeof value !== "string") return fallback;
   const trimmed = value.trim().slice(0, maxLen);
@@ -15,6 +19,15 @@ function cleanStr(value: unknown, fallback: string, maxLen = 80): string {
 }
 
 function boundedNumber(value: unknown, min: number, max: number): number | null {
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === "boolean" ||
+    Array.isArray(value) ||
+    (typeof value === "string" && value.trim() === "")
+  ) {
+    return null;
+  }
   const num = Number(value);
   if (!Number.isFinite(num) || num < min || num > max) return null;
   return num;
@@ -44,7 +57,11 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   let body: Record<string, unknown> = {};
   try {
-    body = (await request.json()) as Record<string, unknown>;
+    const parsed: unknown = await request.json();
+    if (!isPlainObject(parsed)) {
+      return NextResponse.json({ error: "JSON body must be an object" }, { status: 400 });
+    }
+    body = parsed;
   } catch {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
@@ -101,7 +118,11 @@ export async function POST(request: Request) {
 export async function PATCH(request: Request) {
   let body: Record<string, unknown> = {};
   try {
-    body = (await request.json()) as Record<string, unknown>;
+    const parsed: unknown = await request.json();
+    if (!isPlainObject(parsed)) {
+      return NextResponse.json({ error: "JSON body must be an object" }, { status: 400 });
+    }
+    body = parsed;
   } catch {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
@@ -112,8 +133,14 @@ export async function PATCH(request: Request) {
   }
 
   const patch: Parameters<typeof updateFarmerAsync>[1] = {};
-  if (typeof body.name === "string") patch.name = cleanStr(body.name, "", 60);
-  if (typeof body.village === "string") patch.village = cleanStr(body.village, "", 50);
+  if (typeof body.name === "string") {
+    const nextName = cleanStr(body.name, "", 60);
+    if (nextName) patch.name = nextName;
+  }
+  if (typeof body.village === "string") {
+    const nextVillage = cleanStr(body.village, "", 50);
+    if (nextVillage) patch.village = nextVillage;
+  }
   const crop = parseCropId(body.primaryCrop);
   if (crop) patch.primaryCrop = crop;
   if (body.landAcres !== undefined) {
@@ -153,8 +180,10 @@ export async function DELETE(request: Request) {
 
   if (!id) {
     try {
-      const body = (await request.json()) as Record<string, unknown>;
-      id = cleanStr(body.id, "", 60);
+      const parsed: unknown = await request.json();
+      if (isPlainObject(parsed)) {
+        id = cleanStr(parsed.id, "", 60);
+      }
     } catch {
       // No body
     }

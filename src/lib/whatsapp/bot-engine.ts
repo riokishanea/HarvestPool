@@ -38,6 +38,8 @@ interface EngineContext {
   marketSnapshot?: CropMarketSnapshot;
   deferPoolMutation?: boolean;
   deferAuditSave?: boolean;
+  sessionOverride?: BotSession;
+  onSessionUpdate?: (next: BotSession) => void;
 }
 
 interface InternalBotReply extends WhatsAppBotReply {
@@ -94,10 +96,11 @@ function parseCrop(raw: string): CropId | null {
 }
 
 function parseNumber(raw: string): number | null {
-  const cleaned = raw.replace(/[,\s₹kg]/gi, "");
-  const match = cleaned.match(/\d+(\.\d+)?/);
-  if (!match) return null;
-  const val = Number(match[0]);
+  const trimmed = raw.trim();
+  if (!trimmed || /^-\s*\d/.test(trimmed)) return null;
+  const cleaned = trimmed.replace(/(?:rs\.?|₹|kgs?|[\s,])/gi, "");
+  if (!/^\d+(\.\d+)?$/.test(cleaned)) return null;
+  const val = Number(cleaned);
   return Number.isFinite(val) && val >= 0 ? val : null;
 }
 
@@ -153,13 +156,17 @@ function formatBreakevenSummary(
 ): WhatsAppBotReply {
   const crop = CROP_PRESETS[cropId];
   const pool = ctx?.poolState ?? getPoolState();
-  const snap = ctx?.marketSnapshot?.cropId === cropId ? ctx.marketSnapshot : undefined;
+  const snap =
+    ctx?.marketSnapshot?.cropId === cropId && ctx.marketSnapshot.mandis.length > 0
+      ? ctx.marketSnapshot
+      : undefined;
   const mandis = snap ? snap.mandis : crop.mandis;
   const brokerRate = snap ? snap.localBrokerRatePerKg : crop.localBrokerRatePerKg;
   const retailRate = snap ? snap.cityRetailRatePerKg : crop.cityRetailRatePerKg;
-  const bestMandiRate = snap
-    ? Math.max(...mandis.map((m) => m.gradeARatePerKg))
-    : crop.bestMandiGradeARatePerKg;
+  const bestMandiRate =
+    snap && snap.mandis.length > 0
+      ? Math.max(...mandis.map((m) => m.gradeARatePerKg))
+      : crop.bestMandiGradeARatePerKg;
 
   const be = calculateBreakeven({
     cropId,
@@ -255,7 +262,10 @@ function formatRatesSummary(
 ): WhatsAppBotReply {
   const crop = CROP_PRESETS[cropId];
   const pool = ctx?.poolState ?? getPoolState();
-  const snap = ctx?.marketSnapshot?.cropId === cropId ? ctx.marketSnapshot : undefined;
+  const snap =
+    ctx?.marketSnapshot?.cropId === cropId && ctx.marketSnapshot.mandis.length > 0
+      ? ctx.marketSnapshot
+      : undefined;
   const mandis = snap ? snap.mandis : crop.mandis;
   const brokerRate = snap ? snap.localBrokerRatePerKg : crop.localBrokerRatePerKg;
   const retailRate = snap ? snap.cityRetailRatePerKg : crop.cityRetailRatePerKg;
@@ -362,7 +372,11 @@ function joinPoolAndReply(
   ctx?: EngineContext
 ): InternalBotReply {
   const safeWeight = Math.max(10, Math.round(weightKg));
-  setBotSession(phone, { language: lang, flow: "idle" });
+  if (ctx?.onSessionUpdate) {
+    ctx.onSessionUpdate({ language: lang, flow: "idle" });
+  } else {
+    setBotSession(phone, { language: lang, flow: "idle" });
+  }
 
   if (ctx?.deferPoolMutation) {
     return {
@@ -417,10 +431,30 @@ function processWhatsAppMessageInternal(
   const lower = raw.toLowerCase();
   const senderName = (params.profileName || "").trim().slice(0, 60) || "WhatsApp Farmer";
 
-  const session: BotSession = getBotSession(phone);
+  const session: BotSession = ctx?.sessionOverride
+    ? { ...ctx.sessionOverride }
+    : getBotSession(phone);
   if (params.language === "en" || params.language === "ml") {
     session.language = params.language;
   }
+
+  const updateSession = (next: BotSession) => {
+    if (ctx?.onSessionUpdate) {
+      ctx.onSessionUpdate({ ...next });
+    } else {
+      setBotSession(phone, next);
+    }
+  };
+  const clearSession = (keepLang: Language) => {
+    if (ctx?.onSessionUpdate) {
+      ctx.onSessionUpdate({ language: keepLang, flow: "idle" });
+    } else {
+      resetBotSession(phone);
+      if (params.language === "en" || params.language === "ml") {
+        setBotSession(phone, { language: keepLang, flow: "idle" });
+      }
+    }
+  };
 
   // Global language switches
   if (
@@ -430,11 +464,11 @@ function processWhatsAppMessageInternal(
     (lower === "5" && session.flow === "idle")
   ) {
     const nextLang: Language = lower === "5" ? (session.language === "ml" ? "en" : "ml") : "ml";
-    setBotSession(phone, { language: nextLang, flow: "idle" });
+    updateSession({ language: nextLang, flow: "idle" });
     return buildMainMenu(nextLang, ctx?.poolState);
   }
   if (lower === "en" || lower === "english") {
-    setBotSession(phone, { language: "en", flow: "idle" });
+    updateSession({ language: "en", flow: "idle" });
     return buildMainMenu("en", ctx?.poolState);
   }
 
@@ -445,7 +479,7 @@ function processWhatsAppMessageInternal(
     !raw ||
     ["0", "hi", "hello", "start", "menu", "help", "നമസ്കാരം", "ഹലോ", "മെനു"].includes(lower)
   ) {
-    resetBotSession(phone);
+    clearSession(lang);
     return buildMainMenu(lang, ctx?.poolState);
   }
 
@@ -453,7 +487,7 @@ function processWhatsAppMessageInternal(
   if (session.flow === "idle") {
     // Instant sample audit shortcut
     if (lower === "sample" || lower === "audit sample") {
-      setBotSession(phone, { language: lang, flow: "idle" });
+      updateSession({ language: lang, flow: "idle" });
       return runSampleAudit(lang);
     }
 
@@ -482,7 +516,7 @@ function processWhatsAppMessageInternal(
           crop.defaultCosts.labor +
           crop.defaultCosts.other;
         const cost = beShortcut[3] ? Number(beShortcut[3]) : defaultCost;
-        setBotSession(phone, { language: lang, flow: "idle" });
+        updateSession({ language: lang, flow: "idle" });
         return formatBreakevenSummary(cropId, weight, cost, lang, ctx);
       }
     }
@@ -502,7 +536,7 @@ function processWhatsAppMessageInternal(
           quickReplies: cropReplies(lang),
         };
       }
-      setBotSession(phone, { ...session, flow: "breakeven_weight", cropId });
+      updateSession({ ...session, flow: "breakeven_weight", cropId });
       return {
         language: lang,
         text:
@@ -516,13 +550,13 @@ function processWhatsAppMessageInternal(
     case "breakeven_weight": {
       const weightKg = parseNumber(raw);
       const cropId = session.cropId ?? "tomato";
-      if (!weightKg || weightKg <= 0) {
+      if (!weightKg || weightKg <= 0 || weightKg > 50000) {
         return {
           language: lang,
           text:
             lang === "ml"
-              ? "ദയവായി ഒരു ഭാരം തിരഞ്ഞെടുക്കുക (kg):"
-              : "Please tap a weight or enter a number in kg:",
+              ? "ദയവായി ഒരു ഭാരം തിരഞ്ഞെടുക്കുക (1–50,000 kg):"
+              : "Please tap a weight or enter 1–50,000 kg:",
           quickReplies: weightReplies(lang),
         };
       }
@@ -532,7 +566,7 @@ function processWhatsAppMessageInternal(
         crop.defaultCosts.fertilizer +
         crop.defaultCosts.labor +
         crop.defaultCosts.other;
-      setBotSession(phone, { ...session, flow: "breakeven_cost", weightKg });
+      updateSession({ ...session, flow: "breakeven_cost", weightKg });
       return {
         language: lang,
         text:
@@ -554,19 +588,25 @@ function processWhatsAppMessageInternal(
 
     case "breakeven_cost": {
       const totalCost = parseNumber(raw);
-      if (totalCost === null) {
+      const cropId = session.cropId ?? "tomato";
+      const crop = CROP_PRESETS[cropId];
+      const avgCost =
+        crop.defaultCosts.seeds +
+        crop.defaultCosts.fertilizer +
+        crop.defaultCosts.labor +
+        crop.defaultCosts.other;
+      if (totalCost === null || totalCost > 10000000) {
         return {
           language: lang,
           text:
             lang === "ml"
               ? "ആകെ ചെലവ് രൂപയിൽ നൽകുക (ഉദാ: 6800):"
               : "Enter total spend in rupees (e.g. 6800):",
-          quickReplies: [{ id: "avg", label: "Use ₹6,800", value: "6800" }],
+          quickReplies: [{ id: "avg", label: `Use ${formatINR(avgCost)}`, value: String(avgCost) }],
         };
       }
-      const cropId = session.cropId ?? "tomato";
       const weightKg = session.weightKg ?? 400;
-      setBotSession(phone, { language: lang, flow: "idle" });
+      updateSession({ language: lang, flow: "idle" });
       return formatBreakevenSummary(cropId, weightKg, totalCost, lang, ctx);
     }
 
@@ -579,20 +619,23 @@ function processWhatsAppMessageInternal(
           quickReplies: cropReplies(lang),
         };
       }
-      setBotSession(phone, { language: lang, flow: "idle" });
+      updateSession({ language: lang, flow: "idle" });
       return formatRatesSummary(cropId, lang, ctx);
     }
 
     case "pool_weight": {
       const weightKg = parseNumber(raw);
-      if (!weightKg || weightKg <= 0) {
+      if (!weightKg || weightKg <= 0 || weightKg > 10000) {
         return {
           language: lang,
-          text: lang === "ml" ? "നിങ്ങളുടെ വിളവ് ഭാരം ടാപ്പ് ചെയ്യുക:" : "Tap your harvest weight:",
+          text:
+            lang === "ml"
+              ? "നിങ്ങളുടെ വിളവ് ഭാരം നൽകുക (1–10,000 kg):"
+              : "Tap or enter your harvest weight (1–10,000 kg):",
           quickReplies: weightReplies(lang),
         };
       }
-      setBotSession(phone, { ...session, flow: "pool_grade", weightKg });
+      updateSession({ ...session, flow: "pool_grade", weightKg });
       return {
         language: lang,
         text:
@@ -624,7 +667,7 @@ function processWhatsAppMessageInternal(
           ],
         };
       }
-      setBotSession(phone, { ...session, flow: "pool_name", grade });
+      updateSession({ ...session, flow: "pool_name", grade });
       return {
         language: lang,
         text:
@@ -642,19 +685,23 @@ function processWhatsAppMessageInternal(
     case "pool_name": {
       const weightKg = session.weightKg ?? 400;
       const grade = session.grade ?? "A";
-      return joinPoolAndReply(phone, weightKg, grade, raw || senderName, lang, ctx);
+      const safeName = (raw || senderName).trim().slice(0, 60) || senderName;
+      return joinPoolAndReply(phone, weightKg, grade, safeName, lang, ctx);
     }
 
     case "audit_weight": {
       const weightKg = parseNumber(raw);
-      if (!weightKg || weightKg <= 0) {
+      if (!weightKg || weightKg <= 0 || weightKg > 50000) {
         return {
           language: lang,
-          text: lang === "ml" ? "കൊടുത്ത ഭാരം (kg) നൽകുക:" : "Enter delivered weight (kg):",
+          text:
+            lang === "ml"
+              ? "കൊടുത്ത ഭാരം നൽകുക (1–50,000 kg):"
+              : "Enter delivered weight (1–50,000 kg):",
           quickReplies: weightReplies(lang),
         };
       }
-      setBotSession(phone, { ...session, flow: "audit_rate", weightKg });
+      updateSession({ ...session, flow: "audit_rate", weightKg });
       return {
         language: lang,
         text:
@@ -671,17 +718,17 @@ function processWhatsAppMessageInternal(
 
     case "audit_rate": {
       const ratePerKg = parseNumber(raw);
-      if (!ratePerKg || ratePerKg <= 0) {
+      if (!ratePerKg || ratePerKg <= 0 || ratePerKg > 1000) {
         return {
           language: lang,
-          text: lang === "ml" ? "സമ്മതിച്ച വില നൽകുക (ഉദാ: 32):" : "Enter rate per kg (e.g. 32):",
+          text: lang === "ml" ? "സമ്മതിച്ച വില നൽകുക (1–1000):" : "Enter rate per kg (1–1000):",
           quickReplies: [{ id: "r32", label: "₹32/kg", value: "32" }],
         };
       }
       const lotGross = (session.weightKg ?? 400) * ratePerKg;
       const cap2 = Math.round(lotGross * 0.02);
       const cut8 = Math.round(lotGross * 0.08);
-      setBotSession(phone, { ...session, flow: "audit_commission", ratePerKg });
+      updateSession({ ...session, flow: "audit_commission", ratePerKg });
       return {
         language: lang,
         text:
@@ -697,7 +744,7 @@ function processWhatsAppMessageInternal(
 
     case "audit_commission": {
       const commissionCharged = parseNumber(raw);
-      if (commissionCharged === null) {
+      if (commissionCharged === null || commissionCharged > 1000000) {
         return {
           language: lang,
           text: lang === "ml" ? "കമ്മീഷൻ തുക (₹) നൽകുക:" : "Enter commission amount (₹):",
@@ -706,7 +753,7 @@ function processWhatsAppMessageInternal(
       }
       const allowedKg = Math.max(1, Math.round((session.weightKg ?? 400) * 0.01));
       const highCutKg = Math.max(5, Math.round((session.weightKg ?? 400) * 0.06));
-      setBotSession(phone, { ...session, flow: "audit_moisture", commissionCharged });
+      updateSession({ ...session, flow: "audit_moisture", commissionCharged });
       return {
         language: lang,
         text:
@@ -723,14 +770,14 @@ function processWhatsAppMessageInternal(
 
     case "audit_moisture": {
       const moistureCutKg = parseNumber(raw);
-      if (moistureCutKg === null) {
+      if (moistureCutKg === null || moistureCutKg > 50000) {
         return {
           language: lang,
           text: lang === "ml" ? "കുറച്ച ഭാരം (kg) നൽകുക:" : "Enter weight cut (kg):",
           quickReplies: [{ id: "m25", label: "25 kg", value: "25" }],
         };
       }
-      setBotSession(phone, { ...session, flow: "audit_handling", moistureCutKg });
+      updateSession({ ...session, flow: "audit_handling", moistureCutKg });
       return {
         language: lang,
         text:
@@ -746,7 +793,7 @@ function processWhatsAppMessageInternal(
 
     case "audit_handling": {
       const handlingFeesCharged = parseNumber(raw);
-      if (handlingFeesCharged === null) {
+      if (handlingFeesCharged === null || handlingFeesCharged > 1000000) {
         return {
           language: lang,
           text: lang === "ml" ? "ചുമട്ടുകൂലി (₹) നൽകുക:" : "Enter handling fees (₹):",
@@ -763,7 +810,7 @@ function processWhatsAppMessageInternal(
       };
       const result = auditBuyerBill(input);
       const receipt = formatWhatsAppAuditReceipt(result, input, lang);
-      setBotSession(phone, { language: lang, flow: "idle" });
+      updateSession({ language: lang, flow: "idle" });
       return {
         language: lang,
         channelHint: "audit",
@@ -783,7 +830,7 @@ function processWhatsAppMessageInternal(
 
   // Idle top-level menu handlers
   if (lower === "1" || lower.includes("breakeven") || lower.includes("cost")) {
-    setBotSession(phone, { language: lang, flow: "breakeven_crop" });
+    updateSession({ language: lang, flow: "breakeven_crop" });
     return {
       language: lang,
       text:
@@ -796,7 +843,7 @@ function processWhatsAppMessageInternal(
 
   if (lower === "2" || lower.includes("pool") || lower.includes("truck") || lower.includes("join")) {
     const { config, result } = ctx?.poolState ?? getPoolState();
-    setBotSession(phone, { language: lang, flow: "pool_weight" });
+    updateSession({ language: lang, flow: "pool_weight" });
     return {
       language: lang,
       channelHint: "pool",
@@ -810,7 +857,7 @@ function processWhatsAppMessageInternal(
 
   if (lower === "3" || lower.includes("audit") || lower.includes("bill") || lower.includes("slip")) {
     if (lower === "check bill") {
-      setBotSession(phone, { language: lang, flow: "audit_weight" });
+      updateSession({ language: lang, flow: "audit_weight" });
       return {
         language: lang,
         channelHint: "audit",
@@ -837,7 +884,7 @@ function processWhatsAppMessageInternal(
   }
 
   if (lower === "4" || lower.includes("rate") || lower.includes("mandi")) {
-    setBotSession(phone, { language: lang, flow: "rates_crop" });
+    updateSession({ language: lang, flow: "rates_crop" });
     return {
       language: lang,
       channelHint: "rates",
@@ -898,6 +945,7 @@ export function formatWhatsAppPlainTextReply(reply: WhatsAppBotReply): string {
 
 export function escapeXml(str: string): string {
   return str
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
@@ -926,7 +974,7 @@ export async function processWhatsAppMessageAsync(params: {
     getBotSessionAsync(params.phone),
     getPoolStateAsync(),
   ]);
-  setBotSession(params.phone, sessionBefore);
+  let sessionAfter: BotSession = { ...sessionBefore };
 
   // Detect if this turn needs live Kerala VFPCK mandi rates
   const lower = (params.text || "").trim().toLowerCase();
@@ -955,6 +1003,10 @@ export async function processWhatsAppMessageAsync(params: {
     marketSnapshot,
     deferPoolMutation: true,
     deferAuditSave: true,
+    sessionOverride: sessionBefore,
+    onSessionUpdate: (next) => {
+      sessionAfter = { ...next };
+    },
   });
 
   let finalReply: WhatsAppBotReply = {
@@ -986,6 +1038,6 @@ export async function processWhatsAppMessageAsync(params: {
     }).catch(() => undefined);
   }
 
-  await setBotSessionAsync(params.phone, getBotSession(params.phone));
+  await setBotSessionAsync(params.phone, sessionAfter);
   return finalReply;
 }

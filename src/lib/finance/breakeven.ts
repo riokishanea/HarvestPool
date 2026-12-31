@@ -49,7 +49,7 @@ export function calculateBreakeven(input: BreakevenInput): BreakevenResult {
     breakevenPerKg > 0 ? ((brokerRate - breakevenPerKg) / breakevenPerKg) * 100 : 0;
 
   let trafficLight: TrafficLight = "green";
-  if (yieldKg === 0 || brokerRate < breakevenPerKg) {
+  if (yieldKg === 0 || brokerRate === 0 || brokerRate < breakevenPerKg) {
     trafficLight = "red";
   } else if (brokerRate < breakevenPerKg * 1.25) {
     trafficLight = "amber";

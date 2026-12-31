@@ -128,8 +128,12 @@ export interface ParsedVfpckRow {
 function stripHtmlAndWhitespace(raw: string): string {
   return raw
     .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
+    .replace(/&nbsp;|&#160;|&#xA0;/gi, " ")
     .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -155,7 +159,11 @@ export function parseVfpckHtml(
   _cropId: CropId
 ): { marketDate: string; rows: ParsedVfpckRow[] } {
   void _cropId;
-  const dateMatch = html.match(/<strong>\s*Date:\s*([^<]+)<\/strong>/i);
+  const sanitized = html
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<style[\s\S]*?<\/style>/gi, "");
+
+  const dateMatch = sanitized.match(/<strong>\s*Date:\s*([^<]+)<\/strong>/i);
   const marketDate = dateMatch
     ? stripHtmlAndWhitespace(dateMatch[1])
     : new Date().toLocaleDateString("en-IN", {
@@ -164,13 +172,13 @@ export function parseVfpckHtml(
         year: "numeric",
       });
 
-  const primaryRowMatches = html.match(
+  const primaryRowMatches = sanitized.match(
     /<tr[^>]*bordercolor=["']#FFC61A["'][^>]*>([\s\S]*?)<\/tr>/gi
   );
   const rowBlocks =
     primaryRowMatches && primaryRowMatches.length > 0
       ? primaryRowMatches
-      : html.match(/<tr[^>]*>([\s\S]*?)<\/tr>/gi) ?? [];
+      : sanitized.match(/<tr[^>]*>([\s\S]*?)<\/tr>/gi) ?? [];
 
   const rows: ParsedVfpckRow[] = [];
 
@@ -205,9 +213,14 @@ function buildSnapshotFromVfpckRows(
 ): CropMarketSnapshot {
   const preset = CROP_PRESETS[cropId];
 
-  const mapped: Array<LiveMandiQuote & { priority: number }> = rows.map((row) => {
+  const seenSlugs = new Set<string>();
+  const mapped: Array<LiveMandiQuote & { priority: number }> = [];
+  for (const row of rows) {
     const meta = KNOWN_VFPCK_MARKETS[row.marketRaw];
     const slug = meta?.slug ?? row.marketRaw.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    if (!slug || seenSlugs.has(slug)) continue;
+    seenSlugs.add(slug);
+
     const name = meta?.name ?? row.marketRaw.charAt(0) + row.marketRaw.slice(1).toLowerCase();
     const nameMl = meta?.nameMl ?? name;
     const distanceKm = meta?.distanceKm ?? 120;
@@ -216,9 +229,9 @@ function buildSnapshotFromVfpckRows(
     const gradeARatePerKg = row.keralaWp > 0 ? row.keralaWp : row.oosWp;
     const gradeBRatePerKg = Math.max(1, Math.round(gradeARatePerKg * 0.82));
     const retailRatePerKg =
-      (row.keralaRp > 0 ? row.keralaRp : row.oosRp) || Math.round(gradeARatePerKg * 1.4);
+      (row.keralaRp > 0 ? row.keralaRp : row.oosRp) || Math.max(1, Math.round(gradeARatePerKg * 1.4));
 
-    return {
+    mapped.push({
       id: slug,
       name,
       nameMl,
@@ -233,8 +246,8 @@ function buildSnapshotFromVfpckRows(
       wholesaleOutOfState: row.oosWp,
       retailOutOfState: row.oosRp,
       priority,
-    };
-  });
+    });
+  }
 
   mapped.sort((a, b) => a.priority - b.priority || a.distanceKm - b.distanceKm);
   const selected = mapped.slice(0, 6).map(({ priority: _p, ...quote }) => {
@@ -422,5 +435,7 @@ export async function getLiveMarketSnapshot(
     // Fall through to offline benchmark
   }
 
-  return buildOfflineBenchmarkSnapshot(cropId);
+  const offlineSnapshot = buildOfflineBenchmarkSnapshot(cropId);
+  cache.set(cropId, { snapshot: offlineSnapshot, expiresAt: Date.now() + 60 * 1000 });
+  return offlineSnapshot;
 }

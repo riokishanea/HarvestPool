@@ -8,7 +8,20 @@ function isCropId(val: string | null | undefined): val is CropId {
   return typeof val === "string" && CROP_ORDER.includes(val as CropId);
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function positiveNum(value: unknown, min = 1, max = 1000): number | null {
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === "boolean" ||
+    Array.isArray(value) ||
+    (typeof value === "string" && value.trim() === "")
+  ) {
+    return null;
+  }
   const num = Number(value);
   if (!Number.isFinite(num) || num < min || num > max) return null;
   return num;
@@ -49,7 +62,11 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   let body: Record<string, unknown> = {};
   try {
-    body = (await request.json()) as Record<string, unknown>;
+    const parsed: unknown = await request.json();
+    if (!isPlainObject(parsed)) {
+      return NextResponse.json({ error: "JSON body must be an object" }, { status: 400 });
+    }
+    body = parsed;
   } catch {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
@@ -69,6 +86,9 @@ export async function POST(request: Request) {
     const snapshot = await getLiveMarketSnapshot(cropId);
     const chosenMandi =
       snapshot.mandis.find((m) => m.id === mandiId) ?? snapshot.mandis[0];
+    if (!chosenMandi) {
+      return NextResponse.json({ error: "No mandi rates available" }, { status: 503 });
+    }
 
     const gradeARatePerKg =
       body.gradeARatePerKg !== undefined
@@ -113,6 +133,8 @@ export async function POST(request: Request) {
       gradeBRatePerKg,
       localBrokerRatePerKg,
       cityRetailRatePerKg,
+      apmcFeePct: chosenMandi.apmcFeePct,
+      soloTruckReferenceCost: chosenMandi.soloTruckCost,
     });
 
     return NextResponse.json({ ...pool, snapshot });

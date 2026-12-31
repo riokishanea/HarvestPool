@@ -97,7 +97,7 @@ export const UI_COPY = {
       freightLabel: "വാടക",
       webhookTitle: "ഡെവലപ്പർ വെബ്ഹുക്കും ഫേസ് 2 വോയ്സ് കോളും",
       webhookDesc:
-        "/api/whatsapp/webhook പ്രവർത്തിപ്പിക്കുന്നത് ഇതേ ബോട്ട് എഞ്ചിനാണ്. Meta Cloud API-ൽ 24 മണിക്കൂർ മറുപടികൾ സൗജന്യമാണ്.",
+        "/api/whatsapp/webhook പ്രവർത്തിപ്പിക്കുന്നത് ഇതേ ബോട്ട് എഞ്ചിനാണ്. Meta Cloud API-ൽ 24 മണിക്കൂർ മറുപടികൾ സൗജന്യമാണ്; Twilio Sandbox സൗജന്യ ട്രയൽ നൽകുന്നു; ഈ സിമുലേറ്ററും wa.me ലിങ്കുകളും എന്നും സൗജന്യമാണ്.",
       voiceTitle: "ഫേസ് 2: സ്മാർട്ട്ഫോൺ ഇല്ലാത്തവർക്ക് വോയ്സ് കോൾ",
       voiceSub:
         "ഇന്ന് കൃഷിഭവനിൽ നേരിട്ടെത്തി സ്ലിപ്പ് വാങ്ങാം. ഫേസ് 2-ൽ ടോൾ-ഫ്രീ മലയാളം വോയ്സ് ലൈനും (Bhashini) SMS സ്ലിപ്പും ലഭിക്കും.",
@@ -147,19 +147,27 @@ export const UI_COPY = {
 export type CopyBundle = (typeof UI_COPY)[Language];
 
 export function formatINR(amount: number, decimals = 0): string {
-  const safe = Number.isFinite(amount) ? amount : 0;
+  const safeDecimals = Number.isFinite(decimals)
+    ? Math.min(20, Math.max(0, Math.trunc(decimals)))
+    : 0;
+  const raw = Number.isFinite(amount) ? amount : 0;
+  const safe = Math.abs(raw) < 0.5 * Math.pow(10, -safeDecimals) ? 0 : raw;
   return new Intl.NumberFormat("en-IN", {
     style: "currency",
     currency: "INR",
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
+    minimumFractionDigits: safeDecimals,
+    maximumFractionDigits: safeDecimals,
   }).format(safe);
 }
 
 export function formatNumber(value: number, decimals = 0): string {
-  const safe = Number.isFinite(value) ? value : 0;
+  const safeDecimals = Number.isFinite(decimals)
+    ? Math.min(20, Math.max(0, Math.trunc(decimals)))
+    : 0;
+  const raw = Number.isFinite(value) ? value : 0;
+  const safe = Math.abs(raw) < 0.5 * Math.pow(10, -safeDecimals) ? 0 : raw;
   return new Intl.NumberFormat("en-IN", {
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
+    minimumFractionDigits: safeDecimals,
+    maximumFractionDigits: safeDecimals,
   }).format(safe);
 }

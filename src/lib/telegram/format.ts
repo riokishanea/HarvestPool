@@ -42,7 +42,7 @@ export function normalizeTelegramCommand(raw: string): string {
 
 /**
  * Escapes HTML entities and converts WhatsApp-style *bold* and _italic_
- * formatting to Telegram-safe HTML (truncated to stay under 4096 chars).
+ * formatting to Telegram-safe HTML (truncated safely under 4096 chars).
  */
 export function whatsappMarkdownToTelegramHtml(text: string): string {
   const escaped = (text || "")
@@ -54,7 +54,34 @@ export function whatsappMarkdownToTelegramHtml(text: string): string {
     .replace(/\*([^*\n]+)\*/g, "<b>$1</b>")
     .replace(/(^|[\s(])_([^_\n]+)_(?=$|[\s.,!?:;)])/gm, "$1<i>$2</i>");
 
-  return converted.length > 4000 ? `${converted.slice(0, 3997)}...` : converted;
+  if (converted.length <= 4000) return converted;
+
+  let truncated = converted.slice(0, 3985);
+  // Avoid cutting inside an open HTML tag or entity
+  const lastLt = truncated.lastIndexOf("<");
+  const lastGt = truncated.lastIndexOf(">");
+  if (lastLt > lastGt) {
+    truncated = truncated.slice(0, lastLt);
+  }
+  const lastAmp = truncated.lastIndexOf("&");
+  const lastSemi = truncated.lastIndexOf(";");
+  if (lastAmp > lastSemi && truncated.length - lastAmp <= 6) {
+    truncated = truncated.slice(0, lastAmp);
+  }
+
+  // Close any unclosed <b> or <i> tags in reverse nesting order
+  const openTags: string[] = [];
+  for (const m of truncated.matchAll(/<\/?(b|i)>/g)) {
+    const tag = m[1];
+    if (m[0].startsWith("</")) {
+      const idx = openTags.lastIndexOf(tag);
+      if (idx !== -1) openTags.splice(idx, 1);
+    } else {
+      openTags.push(tag);
+    }
+  }
+  const closing = openTags.reverse().map((t) => `</${t}>`).join("");
+  return `${truncated}...${closing}`;
 }
 
 function truncateUtf8(str: string, maxBytes: number): string {
@@ -66,6 +93,11 @@ function truncateUtf8(str: string, maxBytes: number): string {
     out += ch;
   }
   return out;
+}
+
+function truncateCodePoints(str: string, maxLen: number): string {
+  const points = Array.from(str);
+  return points.length > maxLen ? points.slice(0, maxLen).join("") : str;
 }
 
 /**
@@ -82,12 +114,16 @@ export function buildInlineKeyboard(
   let pendingRow: TelegramInlineButton[] = [];
 
   for (const qr of quickReplies) {
+    const label = truncateCodePoints((qr.label || "").trim(), 48);
+    const data = truncateUtf8((qr.value || "").trim(), 64);
+    if (!label || !data) continue;
+
     const btn: TelegramInlineButton = {
-      text: qr.label.slice(0, 48),
-      callback_data: truncateUtf8(qr.value, 64),
+      text: label,
+      callback_data: data,
     };
 
-    if (btn.text.length > 18) {
+    if (Array.from(btn.text).length > 18) {
       if (pendingRow.length > 0) {
         rows.push(pendingRow);
         pendingRow = [];

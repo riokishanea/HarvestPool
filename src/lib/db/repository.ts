@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { DEFAULT_TOMATO_POOL } from "@/constants/crops-and-mandis";
 import { getSupabaseAdmin, hashPhone, isSupabaseConfigured, maskPhone } from "@/lib/db/supabase";
 import { auditBuyerBill } from "@/lib/finance/auditor";
@@ -28,6 +29,7 @@ import type {
   BillAuditRecord,
   BillAuditResult,
   BillAuditSummary,
+  BotFlow,
   BotSession,
   CropId,
   CropMarketSnapshot,
@@ -44,6 +46,35 @@ import type {
 } from "@/types/harvestpool";
 
 const DEFAULT_POOL_ID = DEFAULT_TOMATO_POOL.id;
+
+const VALID_BOT_FLOWS = new Set<BotFlow>([
+  "idle",
+  "breakeven_crop",
+  "breakeven_weight",
+  "breakeven_cost",
+  "rates_crop",
+  "pool_weight",
+  "pool_grade",
+  "pool_name",
+  "audit_weight",
+  "audit_rate",
+  "audit_commission",
+  "audit_moisture",
+  "audit_handling",
+]);
+
+function isNumericId(id: string): boolean {
+  return /^\d+$/.test(id.trim());
+}
+
+function isReusablePhone(raw: string): boolean {
+  const trimmed = (raw || "").trim();
+  if (!trimmed || trimmed.toLowerCase().startsWith("tg:")) return false;
+  const digits = trimmed.replace(/\D/g, "");
+  if (digits.length < 7) return false;
+  if (digits === "919847000000" || digits === "9847000000") return false;
+  return true;
+}
 
 interface DbFarmerRow {
   id: number | string;
@@ -248,7 +279,7 @@ export async function createFarmerAsync(input: {
     return { ...createFarmer(input), storageMode: "memory-demo" };
   }
 
-  const code = `HP-KTP-${Date.now().toString().slice(-4)}${Math.floor(Math.random() * 10)}`;
+  const code = `HP-KTP-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
   const { data, error } = await db
     .from("farmers")
     .insert({
@@ -312,14 +343,26 @@ export async function updateFarmerAsync(
     return updated ? { ...updated, storageMode: "memory-demo" } : null;
   }
 
+  if (!isNumericId(id)) return null;
+
   const farmerPatch: Record<string, unknown> = {};
-  if (patch.name) farmerPatch.name = patch.name.trim();
-  if (patch.village) farmerPatch.village = patch.village.trim();
+  if (typeof patch.name === "string" && patch.name.trim()) {
+    farmerPatch.name = patch.name.trim();
+  }
+  if (typeof patch.village === "string" && patch.village.trim()) {
+    farmerPatch.village = patch.village.trim();
+  }
   if (patch.primaryCrop) farmerPatch.primary_crop = patch.primaryCrop;
-  if (typeof patch.landAcres === "number" && patch.landAcres > 0) {
+  if (
+    typeof patch.landAcres === "number" &&
+    Number.isFinite(patch.landAcres) &&
+    patch.landAcres > 0
+  ) {
     farmerPatch.land_acres = Math.round(patch.landAcres * 100) / 100;
   }
-  if (patch.channel) farmerPatch.channel = patch.channel;
+  if (patch.channel === "whatsapp" || patch.channel === "krishibhavan-walkin") {
+    farmerPatch.channel = patch.channel;
+  }
 
   if (Object.keys(farmerPatch).length > 0) {
     const { data, error } = await db
@@ -330,20 +373,35 @@ export async function updateFarmerAsync(
       .maybeSingle();
     if (error) throw new Error(error.message);
     if (!data) return null;
+  } else {
+    const { data, error } = await db
+      .from("farmers")
+      .select("id")
+      .eq("id", id)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data) return null;
   }
 
-  if (patch.weightKg !== undefined || patch.grade !== undefined || patch.channel !== undefined) {
-    const entryPatch: Record<string, unknown> = {};
-    if (typeof patch.weightKg === "number" && patch.weightKg > 0) {
-      entryPatch.weight_kg = Math.round(patch.weightKg);
-    }
-    if (patch.grade) entryPatch.grade = patch.grade;
-    if (patch.channel) entryPatch.joined_via = patch.channel;
-    await db
+  const entryPatch: Record<string, unknown> = {};
+  if (
+    typeof patch.weightKg === "number" &&
+    Number.isFinite(patch.weightKg) &&
+    patch.weightKg > 0
+  ) {
+    entryPatch.weight_kg = Math.round(patch.weightKg);
+  }
+  if (patch.grade === "A" || patch.grade === "B") entryPatch.grade = patch.grade;
+  if (patch.channel === "whatsapp" || patch.channel === "krishibhavan-walkin") {
+    entryPatch.joined_via = patch.channel;
+  }
+  if (Object.keys(entryPatch).length > 0) {
+    const { error: entryErr } = await db
       .from("pool_entries")
       .update(entryPatch)
       .eq("pool_id", DEFAULT_POOL_ID)
       .eq("farmer_id", id);
+    if (entryErr) throw new Error(entryErr.message);
   }
 
   const [{ farmers }, pool] = await Promise.all([listFarmersAsync(), getPoolStateAsync()]);
@@ -361,6 +419,8 @@ export async function deleteFarmerAsync(id: string): Promise<{
     const deleted = deleteFarmerRecord(id);
     return deleted ? { ...deleted, storageMode: "memory-demo" } : null;
   }
+
+  if (!isNumericId(id)) return null;
 
   const { data, error } = await db
     .from("farmers")
@@ -393,17 +453,23 @@ export async function addLotToPoolAsync(input: {
     return { ...addFarmerToPool(input), storageMode: "memory-demo" };
   }
 
-  const phoneHash = hashPhone(input.phone);
-  const { data: existing } = await db
-    .from("farmers")
-    .select("id")
-    .eq("phone_hash", phoneHash)
-    .maybeSingle();
+  let farmerId: number | null = null;
+  if (isReusablePhone(input.phone)) {
+    const phoneHash = hashPhone(input.phone);
+    const { data: existing, error: existingErr } = await db
+      .from("farmers")
+      .select("id")
+      .eq("phone_hash", phoneHash)
+      .order("created_at", { ascending: true })
+      .limit(1)
+      .maybeSingle();
+    if (existingErr) throw new Error(existingErr.message);
+    if (existing?.id) {
+      farmerId = Number(existing.id);
+    }
+  }
 
-  let farmerId: number;
-  if (existing?.id) {
-    farmerId = Number(existing.id);
-  } else {
+  if (farmerId === null) {
     const created = await createFarmerAsync({
       name: input.name,
       phone: input.phone,
@@ -440,11 +506,28 @@ export async function updateLotInPoolAsync(
   }
 
   const entryPatch: Record<string, unknown> = {};
-  if (typeof patch.weightKg === "number" && patch.weightKg > 0) {
+  if (
+    typeof patch.weightKg === "number" &&
+    Number.isFinite(patch.weightKg) &&
+    patch.weightKg > 0
+  ) {
     entryPatch.weight_kg = Math.round(patch.weightKg);
   }
-  if (patch.grade) entryPatch.grade = patch.grade;
-  if (patch.channel) entryPatch.joined_via = patch.channel;
+  if (patch.grade === "A" || patch.grade === "B") entryPatch.grade = patch.grade;
+  if (patch.channel === "whatsapp" || patch.channel === "krishibhavan-walkin") {
+    entryPatch.joined_via = patch.channel;
+  }
+
+  if (Object.keys(entryPatch).length === 0) {
+    const { data, error } = await db
+      .from("pool_entries")
+      .select("id")
+      .eq("id", id)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data) return null;
+    return getPoolStateAsync();
+  }
 
   const { data, error } = await db
     .from("pool_entries")
@@ -494,12 +577,13 @@ export async function selectBidAsync(bidId: string): Promise<{
     return { ...selectTruckBid(bidId), storageMode: "memory-demo" };
   }
 
-  const { data: bid } = await db
+  const { data: bid, error: bidErr } = await db
     .from("truck_bids")
     .select("id")
     .eq("id", bidId)
     .eq("pool_id", DEFAULT_POOL_ID)
     .maybeSingle();
+  if (bidErr) throw new Error(bidErr.message);
   if (!bid) return null;
 
   const { error } = await db
@@ -550,6 +634,7 @@ export async function updatePoolAsync(
       | "localBrokerRatePerKg"
       | "cityRetailRatePerKg"
       | "apmcFeePct"
+      | "soloTruckReferenceCost"
     >
   >
 ): Promise<{ config: TruckPoolConfig; result: TruckPoolResult; storageMode: StorageMode }> {
@@ -562,16 +647,27 @@ export async function updatePoolAsync(
   if (patch.cropId !== undefined) dbPatch.crop_id = patch.cropId;
   if (patch.targetMandiName !== undefined) dbPatch.target_mandi_name = patch.targetMandiName;
   if (patch.targetMandiNameMl !== undefined) dbPatch.target_mandi_name_ml = patch.targetMandiNameMl;
-  if (patch.windowHours !== undefined) dbPatch.window_hours = Math.round(patch.windowHours);
-  if (patch.gradeARatePerKg !== undefined) dbPatch.grade_a_rate_per_kg = patch.gradeARatePerKg;
-  if (patch.gradeBRatePerKg !== undefined) dbPatch.grade_b_rate_per_kg = patch.gradeBRatePerKg;
-  if (patch.localBrokerRatePerKg !== undefined) {
+  if (patch.windowHours !== undefined && Number.isFinite(patch.windowHours)) {
+    dbPatch.window_hours = Math.round(patch.windowHours);
+  }
+  if (patch.gradeARatePerKg !== undefined && Number.isFinite(patch.gradeARatePerKg)) {
+    dbPatch.grade_a_rate_per_kg = patch.gradeARatePerKg;
+  }
+  if (patch.gradeBRatePerKg !== undefined && Number.isFinite(patch.gradeBRatePerKg)) {
+    dbPatch.grade_b_rate_per_kg = patch.gradeBRatePerKg;
+  }
+  if (patch.localBrokerRatePerKg !== undefined && Number.isFinite(patch.localBrokerRatePerKg)) {
     dbPatch.local_broker_rate_per_kg = patch.localBrokerRatePerKg;
   }
-  if (patch.cityRetailRatePerKg !== undefined) {
+  if (patch.cityRetailRatePerKg !== undefined && Number.isFinite(patch.cityRetailRatePerKg)) {
     dbPatch.city_retail_rate_per_kg = patch.cityRetailRatePerKg;
   }
-  if (patch.apmcFeePct !== undefined) dbPatch.apmc_fee_pct = patch.apmcFeePct;
+  if (patch.apmcFeePct !== undefined && Number.isFinite(patch.apmcFeePct)) {
+    dbPatch.apmc_fee_pct = patch.apmcFeePct;
+  }
+  if (patch.soloTruckReferenceCost !== undefined && Number.isFinite(patch.soloTruckReferenceCost)) {
+    dbPatch.solo_truck_reference_cost = patch.soloTruckReferenceCost;
+  }
 
   const { error } = await db.from("truck_pools").update(dbPatch).eq("id", DEFAULT_POOL_ID);
   if (error) throw new Error(error.message);
@@ -594,6 +690,8 @@ export async function assignFarmerToPoolAsync(
     const added = addExistingFarmerToPool(farmerId, weightKg, grade);
     return added ? { ...added, storageMode: "memory-demo" } : null;
   }
+
+  if (!isNumericId(farmerId)) return null;
 
   const { data: farmer, error: fErr } = await db
     .from("farmers")
@@ -663,14 +761,17 @@ export async function getCachedMandiPricesAsync(
   }));
 
   const minWp = Math.min(...mandis.map((m) => m.gradeARatePerKg));
-  const cityRetail = mandis[0]?.retailRatePerKg ?? Math.round(minWp * 1.4);
+  const cityRetail = mandis[0]?.retailRatePerKg ?? Math.max(1, Math.round(minWp * 1.4));
+  const freshest = rows.reduce((latest, row) =>
+    row.fetched_at > latest.fetched_at ? row : latest
+  );
 
   return {
     cropId,
     source: "supabase-cache",
-    sourceLabel: `Supabase Cache (${rows[0].market_date})`,
-    marketDate: rows[0].market_date,
-    fetchedAt: rows[0].fetched_at,
+    sourceLabel: `Supabase Cache (${freshest.market_date})`,
+    marketDate: freshest.market_date,
+    fetchedAt: freshest.fetched_at,
     localBrokerRatePerKg: Math.max(1, Math.min(minWp - 2, Math.round(minWp * 0.72))),
     cityRetailRatePerKg: cityRetail,
     mandis,
@@ -682,22 +783,41 @@ export async function upsertMandiPricesAsync(snapshot: CropMarketSnapshot): Prom
   const db = getSupabaseAdmin();
   if (!db || snapshot.mandis.length === 0) return;
 
-  const payload = snapshot.mandis.map((m) => ({
-    id: `${snapshot.cropId}:${m.id}`,
-    crop_id: snapshot.cropId,
-    market_slug: m.id,
-    market_name: m.name,
-    market_name_ml: m.nameMl,
-    distance_km: Math.max(1, Math.round(m.distanceKm)),
-    grade_a_rate: m.gradeARatePerKg,
-    grade_b_rate: m.gradeBRatePerKg,
-    retail_rate: m.retailRatePerKg,
-    solo_truck_cost: m.soloTruckCost,
-    apmc_fee_pct: m.apmcFeePct,
-    source: snapshot.source,
-    market_date: snapshot.marketDate,
-    fetched_at: snapshot.fetchedAt,
-  }));
+  const seenIds = new Set<string>();
+  const payload = snapshot.mandis
+    .filter(
+      (m) =>
+        m.id &&
+        Number.isFinite(m.gradeARatePerKg) &&
+        m.gradeARatePerKg > 0 &&
+        Number.isFinite(m.gradeBRatePerKg) &&
+        m.gradeBRatePerKg > 0 &&
+        Number.isFinite(m.retailRatePerKg) &&
+        m.retailRatePerKg > 0
+    )
+    .map((m) => ({
+      id: `${snapshot.cropId}:${m.id}`,
+      crop_id: snapshot.cropId,
+      market_slug: m.id,
+      market_name: m.name,
+      market_name_ml: m.nameMl,
+      distance_km: Math.max(1, Math.round(m.distanceKm)),
+      grade_a_rate: m.gradeARatePerKg,
+      grade_b_rate: m.gradeBRatePerKg,
+      retail_rate: m.retailRatePerKg,
+      solo_truck_cost: Math.max(0, m.soloTruckCost),
+      apmc_fee_pct: Math.min(25, Math.max(0, m.apmcFeePct)),
+      source: snapshot.source,
+      market_date: snapshot.marketDate,
+      fetched_at: snapshot.fetchedAt,
+    }))
+    .filter((row) => {
+      if (seenIds.has(row.id)) return false;
+      seenIds.add(row.id);
+      return true;
+    });
+
+  if (payload.length === 0) return;
 
   const { error } = await db.from("mandi_prices").upsert(payload, { onConflict: "id" });
   if (error) {
@@ -734,7 +854,7 @@ function mapBillAuditRow(row: DbBillAuditRow): BillAuditRecord {
     commissionCharged: Number(row.commission_charged),
     moistureCutKg: Number(row.moisture_cut_kg),
     handlingFeesCharged: Number(row.handling_fees_charged),
-    netPaidByBuyer: row.net_paid_by_buyer === null ? undefined : Number(row.net_paid_by_buyer),
+    netPaidByBuyer: row.net_paid_by_buyer == null ? undefined : Number(row.net_paid_by_buyer),
     commissionCapPct: Number(row.commission_cap_pct),
     expectedFairPayout: Number(row.expected_fair_payout),
     actualSlipPayout: Number(row.actual_slip_payout),
@@ -765,18 +885,39 @@ export async function listBillAuditsAsync(): Promise<{
     return { ...listBillAudits(), storageMode: "memory-demo" };
   }
 
-  const { data, error } = await db
-    .from("bill_audits")
-    .select("*")
-    .order("created_at", { ascending: false })
-    .limit(30);
+  const [recentRes, summaryRes] = await Promise.all([
+    db
+      .from("bill_audits")
+      .select("*")
+      .order("created_at", { ascending: false })
+      .limit(30),
+    db
+      .from("bill_audits")
+      .select("verdict, total_illegal_overcharge"),
+  ]);
 
-  if (error) throw new Error(error.message);
+  if (recentRes.error) throw new Error(recentRes.error.message);
+  if (summaryRes.error) throw new Error(summaryRes.error.message);
 
-  const audits = ((data ?? []) as DbBillAuditRow[]).map(mapBillAuditRow);
+  const audits = ((recentRes.data ?? []) as DbBillAuditRow[]).map(mapBillAuditRow);
+  const allRows = (summaryRes.data ?? []) as Array<{
+    verdict: "clean" | "overcharged";
+    total_illegal_overcharge: number | string;
+  }>;
+  const summary: BillAuditSummary =
+    allRows.length > 0
+      ? {
+          totalAudits: allRows.length,
+          overchargedCount: allRows.filter((a) => a.verdict === "overcharged").length,
+          totalOverchargesFlaggedInr: Math.round(
+            allRows.reduce((sum, a) => sum + Number(a.total_illegal_overcharge || 0), 0)
+          ),
+        }
+      : summarizeAudits(audits);
+
   return {
     audits,
-    summary: summarizeAudits(audits),
+    summary,
     storageMode: "supabase",
   };
 }
@@ -834,18 +975,25 @@ export async function resetPoolAsync(): Promise<{
     return { ...resetPoolState(), storageMode: "memory-demo" };
   }
 
-  // Re-point pool to winning default bid and keep seeded rows intact
-  await db
+  // Reset all pool settings back to the canonical tomato benchmark
+  const { error } = await db
     .from("truck_pools")
     .update({
-      selected_bid_id: "bid-eicher-3500",
-      grade_a_rate_per_kg: 32,
-      grade_b_rate_per_kg: 26,
-      local_broker_rate_per_kg: 18,
-      apmc_fee_pct: 2,
+      crop_id: DEFAULT_TOMATO_POOL.cropId,
+      target_mandi_name: DEFAULT_TOMATO_POOL.targetMandiName,
+      target_mandi_name_ml: DEFAULT_TOMATO_POOL.targetMandiNameMl,
+      window_hours: DEFAULT_TOMATO_POOL.windowHours,
+      selected_bid_id: DEFAULT_TOMATO_POOL.selectedBidId,
+      grade_a_rate_per_kg: DEFAULT_TOMATO_POOL.gradeARatePerKg,
+      grade_b_rate_per_kg: DEFAULT_TOMATO_POOL.gradeBRatePerKg,
+      local_broker_rate_per_kg: DEFAULT_TOMATO_POOL.localBrokerRatePerKg,
+      city_retail_rate_per_kg: DEFAULT_TOMATO_POOL.cityRetailRatePerKg,
+      apmc_fee_pct: DEFAULT_TOMATO_POOL.apmcFeePct,
+      solo_truck_reference_cost: DEFAULT_TOMATO_POOL.soloTruckReferenceCost,
       updated_at: new Date().toISOString(),
     })
     .eq("id", DEFAULT_POOL_ID);
+  if (error) throw new Error(error.message);
 
   return getPoolStateAsync();
 }
@@ -857,20 +1005,25 @@ export async function getBotSessionAsync(phone: string): Promise<BotSession> {
   }
 
   const key = hashPhone(phone);
-  const { data } = await db
+  const { data, error } = await db
     .from("whatsapp_sessions")
     .select("language, flow, session_data")
     .eq("phone_hash", key)
     .maybeSingle();
 
+  if (error) {
+    console.warn("getBotSessionAsync failed:", error.message);
+  }
+
   if (!data) {
     return { language: "en", flow: "idle" };
   }
 
+  const rawFlow = String(data.flow ?? "idle") as BotFlow;
   const extra = (data.session_data ?? {}) as Omit<BotSession, "language" | "flow">;
   return {
     language: data.language === "ml" ? "ml" : "en",
-    flow: (data.flow as BotSession["flow"]) || "idle",
+    flow: VALID_BOT_FLOWS.has(rawFlow) ? rawFlow : "idle",
     ...extra,
   };
 }
@@ -883,19 +1036,26 @@ export async function setBotSessionAsync(phone: string, session: BotSession): Pr
   }
 
   const { language, flow, ...rest } = session;
-  await db.from("whatsapp_sessions").upsert({
+  const { error } = await db.from("whatsapp_sessions").upsert({
     phone_hash: hashPhone(phone),
     language: language === "ml" ? "ml" : "en",
-    flow,
+    flow: VALID_BOT_FLOWS.has(flow) ? flow : "idle",
     session_data: rest,
     updated_at: new Date().toISOString(),
   });
+  if (error) {
+    console.warn("setBotSessionAsync failed:", error.message);
+  }
 }
 
 export async function resetBotSessionAsync(phone: string, keepLang?: Language): Promise<void> {
   const db = getSupabaseAdmin();
   if (!db) {
-    resetBotSession(phone);
+    if (keepLang) {
+      setBotSession(phone, { language: keepLang, flow: "idle" });
+    } else {
+      resetBotSession(phone);
+    }
     return;
   }
   const current = await getBotSessionAsync(phone);

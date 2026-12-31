@@ -36,7 +36,8 @@ export function evaluateTruckBids(
 
   for (const bid of bids) {
     const cost = nonNeg(bid.quotedHireCost);
-    const fits = safeWeight <= nonNeg(bid.capacityKg);
+    const cap = nonNeg(bid.capacityKg);
+    const fits = cap > 0 && safeWeight <= cap;
     if (fits && cost < lowestFittingCost) {
       lowestFittingCost = cost;
       lowestFittingId = bid.id;
@@ -46,8 +47,8 @@ export function evaluateTruckBids(
   return bids.map((bid) => {
     const cost = nonNeg(bid.quotedHireCost);
     const cap = nonNeg(bid.capacityKg);
-    const fitsCurrentLoad = safeWeight <= cap;
-    const overflowKg = fitsCurrentLoad ? 0 : safeWeight - cap;
+    const fitsCurrentLoad = cap > 0 && safeWeight <= cap;
+    const overflowKg = fitsCurrentLoad ? 0 : Math.max(0, safeWeight - cap);
     const costPerKg = safeWeight > 0 ? cost / safeWeight : cap > 0 ? cost / cap : 0;
     const savingsVsHighestBid = Math.max(0, highestCost - cost);
 
@@ -78,7 +79,7 @@ export function calculateTruckPool(config: TruckPoolConfig): TruckPoolResult {
   const gradeBRate = nonNeg(config.gradeBRatePerKg);
   const brokerRate = nonNeg(config.localBrokerRatePerKg);
   const retailRate = nonNeg(config.cityRetailRatePerKg);
-  const apmcFeePct = nonNeg(config.apmcFeePct);
+  const apmcFeePct = Math.min(100, nonNeg(config.apmcFeePct));
   const soloRefCost = nonNeg(config.soloTruckReferenceCost);
 
   const validEntries = config.entries.filter((e) => nonNeg(e.weightKg) > 0);
@@ -188,20 +189,31 @@ export function formatWhatsAppPayoutSlip(
   config: TruckPoolConfig,
   lang: Language
 ): string {
-  const crop = CROP_PRESETS[config.cropId];
+  const crop = CROP_PRESETS[config.cropId] ?? CROP_PRESETS.tomato;
   const roundedNet = Math.round(slip.netPayout);
   const roundedBroker = Math.round(slip.localBrokerEquivalent);
   const roundedGain = roundedNet - roundedBroker;
+  const signedGain =
+    roundedGain >= 0 ? `+${formatINR(roundedGain)}` : formatINR(roundedGain);
   const selectedBid = config.bids.find((b) => b.id === config.selectedBidId);
-  const truckLabel = selectedBid ? selectedBid.vehicleName : `${config.truckCapacityKg} kg Truck`;
+  const effectiveHireCost = nonNeg(
+    selectedBid ? selectedBid.quotedHireCost : config.truckHireCost
+  );
+  const effectiveCapacityKg = nonNeg(
+    selectedBid ? selectedBid.capacityKg : config.truckCapacityKg
+  );
+  const truckLabel = selectedBid
+    ? selectedBid.vehicleName
+    : `${effectiveCapacityKg} kg Truck`;
 
   if (lang === "ml") {
+    const diffLabel = roundedGain >= 0 ? "അധിക ലാഭം" : "ബ്രോക്കറുമായി വ്യത്യാസം";
     return [
       `*HarvestPool പേയ്മെന്റ് സ്ലിപ്പ്*`,
       `കർഷകൻ: ${slip.name} (${slip.village})`,
       `വിള: ${crop.nameMl} · ${formatNumber(slip.weightKg)} കി.ഗ്രാം (ഗ്രേഡ് ${slip.grade})`,
       `മണ്ഡി: ${config.targetMandiNameMl}`,
-      `ട്രക്ക്: ${truckLabel} (${formatINR(config.truckHireCost)})`,
+      `ട്രക്ക്: ${truckLabel} (${formatINR(effectiveHireCost)})`,
       `----------------------------`,
       `മൊത്തം തുക (@ ${formatINR(slip.ratePerKg)}/kg): ${formatINR(slip.grossPayout, 2)}`,
       `പങ്കിട്ട വാടക (${formatINR(slip.freightPerKg, 2)}/kg): -${formatINR(slip.freightShare, 2)}`,
@@ -209,19 +221,20 @@ export function formatWhatsAppPayoutSlip(
       `----------------------------`,
       `*കയ്യിൽ ലഭിക്കുന്നത്: ${formatINR(roundedNet)}*`,
       `ലോക്കൽ ബ്രോക്കർ: ${formatINR(roundedBroker)}`,
-      `*അധിക ലാഭം: +${formatINR(roundedGain)}*`,
+      `*${diffLabel}: ${signedGain}*`,
       `വാടക കുറവ്: ${formatNumber(slip.freightDropPct, 0)}% (ഒറ്റയ്ക്കുള്ള ട്രക്കിനെ അപേക്ഷിച്ച്)`,
       ``,
       `സൂചക കണക്ക് · HarvestPool`,
     ].join("\n");
   }
 
+  const diffLabel = roundedGain >= 0 ? "EXTRA PROFIT" : "DIFF VS BROKER";
   return [
     `*HarvestPool Payout Slip*`,
     `Farmer: ${slip.name} (${slip.village})`,
     `Crop: ${crop.name} · ${formatNumber(slip.weightKg)} kg (Grade ${slip.grade})`,
     `Mandi: ${config.targetMandiName}`,
-    `Truck: ${truckLabel} (${formatINR(config.truckHireCost)})`,
+    `Truck: ${truckLabel} (${formatINR(effectiveHireCost)})`,
     `----------------------------`,
     `Gross (@ ${formatINR(slip.ratePerKg)}/kg): ${formatINR(slip.grossPayout, 2)}`,
     `Shared Freight (${formatINR(slip.freightPerKg, 2)}/kg): -${formatINR(slip.freightShare, 2)}`,
@@ -229,7 +242,7 @@ export function formatWhatsAppPayoutSlip(
     `----------------------------`,
     `*NET PAYOUT: ${formatINR(roundedNet)}*`,
     `Local Broker Baseline: ${formatINR(roundedBroker)}`,
-    `*EXTRA PROFIT: +${formatINR(roundedGain)}*`,
+    `*${diffLabel}: ${signedGain}*`,
     `Freight Drop vs Solo: ${formatNumber(slip.freightDropPct, 0)}%`,
     ``,
     `Indicative calculation · Verified by Krishi Bhavan`,
@@ -244,9 +257,11 @@ export function formatPrintableCounterSlip(
   config: TruckPoolConfig,
   lang: Language
 ): string {
-  const crop = CROP_PRESETS[config.cropId];
+  const crop = CROP_PRESETS[config.cropId] ?? CROP_PRESETS.tomato;
   const roundedNet = Math.round(slip.netPayout);
   const roundedGain = roundedNet - Math.round(slip.localBrokerEquivalent);
+  const signedGain =
+    roundedGain >= 0 ? `+${formatINR(roundedGain)}` : formatINR(roundedGain);
   const poolShort = config.id.toUpperCase();
 
   if (lang === "ml") {
@@ -255,7 +270,7 @@ export function formatPrintableCounterSlip(
       `കർഷകൻ: ${slip.name} | ${slip.phone}`,
       `${crop.nameMl} ${formatNumber(slip.weightKg)}kg (ഗ്രേഡ് ${slip.grade}) -> ${config.targetMandiNameMl}`,
       `മൊത്തം ${formatINR(slip.grossPayout)} - വാടക ${formatINR(slip.freightShare)} - ഫീ ${formatINR(slip.apmcFee)}`,
-      `ലഭിക്കുന്ന തുക: ${formatINR(roundedNet)} (+${formatINR(roundedGain)} അധികം)`,
+      `ലഭിക്കുന്ന തുക: ${formatINR(roundedNet)} (${signedGain} ${roundedGain >= 0 ? "അധികം" : "വ്യത്യാസം"})`,
     ].join("\n");
   }
 
@@ -264,6 +279,6 @@ export function formatPrintableCounterSlip(
     `Farmer: ${slip.name} | ${slip.phone}`,
     `${crop.name} ${formatNumber(slip.weightKg)}kg (Grade ${slip.grade}) -> ${config.targetMandiName}`,
     `Gross ${formatINR(slip.grossPayout)} - Freight ${formatINR(slip.freightShare)} - Fee ${formatINR(slip.apmcFee)}`,
-    `NET PAYOUT: ${formatINR(roundedNet)} (+${formatINR(roundedGain)} vs broker)`,
+    `NET PAYOUT: ${formatINR(roundedNet)} (${signedGain} vs broker)`,
   ].join("\n");
 }

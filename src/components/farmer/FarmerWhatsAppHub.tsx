@@ -120,7 +120,7 @@ function buildWelcomeMessage(
     id: `welcome-${lang}-init`,
     sender: "bot",
     text,
-    timestamp: "Now",
+    timestamp: lang === "ml" ? "ഇപ്പോൾ" : "Now",
     quickReplies: getWelcomeQuickReplies(lang),
   };
 }
@@ -151,6 +151,12 @@ export function FarmerWhatsAppHub() {
   const [voiceStep, setVoiceStep] = useState(2);
   const [curlCopied, setCurlCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const msgIdRef = useRef(0);
+  const chatEpochRef = useRef(0);
+
+  useEffect(() => {
+    document.documentElement.lang = language;
+  }, [language]);
 
   useEffect(() => {
     return () => {
@@ -183,10 +189,13 @@ export function FarmerWhatsAppHub() {
       if (!text || isSending) return;
 
       const requestedLang = languageOverride ?? language;
+      const epoch = chatEpochRef.current;
+      msgIdRef.current += 1;
+      const farmerMsgId = `f-${msgIdRef.current}`;
       setMessages((prev) => [
         ...prev,
         {
-          id: `f-${Date.now()}`,
+          id: farmerMsgId,
           sender: "farmer",
           text,
           timestamp: getClockTime(),
@@ -215,14 +224,18 @@ export function FarmerWhatsAppHub() {
           applyState(data.pool.config);
         }
 
+        if (epoch !== chatEpochRef.current) return;
+
         if (data.reply.language && data.reply.language !== requestedLang) {
           setLanguage(data.reply.language);
         }
 
+        msgIdRef.current += 1;
+        const botMsgId = `b-${msgIdRef.current}`;
         setMessages((prev) => [
           ...prev,
           {
-            id: `b-${Date.now()}`,
+            id: botMsgId,
             sender: "bot",
             text: data.reply.text,
             timestamp: getClockTime(),
@@ -231,14 +244,17 @@ export function FarmerWhatsAppHub() {
           },
         ]);
       } catch {
+        if (epoch !== chatEpochRef.current) return;
         const fallbackText =
           requestedLang === "ml"
             ? "കണക്ഷൻ തടസ്സം. വീണ്ടും ശ്രമിക്കുക."
             : "Connection issue. Please tap a button to try again.";
+        msgIdRef.current += 1;
+        const errMsgId = `err-${msgIdRef.current}`;
         setMessages((prev) => [
           ...prev,
           {
-            id: `err-${Date.now()}`,
+            id: errMsgId,
             sender: "bot",
             text: fallbackText,
             timestamp: getClockTime(),
@@ -246,13 +262,17 @@ export function FarmerWhatsAppHub() {
           },
         ]);
       } finally {
-        setIsSending(false);
+        if (epoch === chatEpochRef.current) {
+          setIsSending(false);
+        }
       }
     },
     [applyState, isSending, language]
   );
 
   const handleResetChat = useCallback(() => {
+    chatEpochRef.current += 1;
+    setIsSending(false);
     setMessages([
       buildWelcomeMessage(
         language,
@@ -260,6 +280,16 @@ export function FarmerWhatsAppHub() {
         result.pooledFreightPerKg
       ),
     ]);
+    // Reset backend bot session so any in-progress flow is cleared cleanly
+    void fetch("/api/whatsapp/webhook", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        phone: "farmer-demo",
+        text: "0",
+        language,
+      }),
+    }).catch(() => undefined);
   }, [language, result.pooledFreightPerKg, result.slips.length]);
 
   const handleLanguageToggle = () => {
@@ -270,19 +300,26 @@ export function FarmerWhatsAppHub() {
   };
 
   const handleCopyCurl = async () => {
+    let ok = false;
     try {
       await navigator.clipboard.writeText(CURL_SNIPPET);
+      ok = true;
     } catch {
-      const area = document.createElement("textarea");
-      area.value = CURL_SNIPPET;
-      area.setAttribute("readonly", "");
-      area.style.position = "absolute";
-      area.style.left = "-9999px";
-      document.body.appendChild(area);
-      area.select();
-      document.execCommand("copy");
-      document.body.removeChild(area);
+      try {
+        const area = document.createElement("textarea");
+        area.value = CURL_SNIPPET;
+        area.setAttribute("readonly", "");
+        area.style.position = "absolute";
+        area.style.left = "-9999px";
+        document.body.appendChild(area);
+        area.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(area);
+      } catch {
+        ok = false;
+      }
     }
+    if (!ok) return;
     setCurlCopied(true);
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
@@ -446,9 +483,14 @@ export function FarmerWhatsAppHub() {
                     }`}
                   >
                     {liveTomato.source === "vfpck-live"
-                      ? `Live VFPCK · ${
-                          liveTomato.mandis.find((m) => m.id === "ernakulam")?.name ??
-                          liveTomato.mandis[0]?.name
+                      ? `${language === "ml" ? "ലൈവ് VFPCK" : "Live VFPCK"} · ${
+                          language === "ml"
+                            ? (liveTomato.mandis.find((m) => m.id === "ernakulam")?.nameMl ??
+                              liveTomato.mandis[0]?.nameMl ??
+                              "")
+                            : (liveTomato.mandis.find((m) => m.id === "ernakulam")?.name ??
+                              liveTomato.mandis[0]?.name ??
+                              "")
                         } ${formatINR(
                           liveTomato.mandis.find((m) => m.id === "ernakulam")?.gradeARatePerKg ??
                             liveTomato.mandis[0]?.gradeARatePerKg ??
@@ -464,7 +506,11 @@ export function FarmerWhatsAppHub() {
                       : "bg-[#F2EFE8] text-[#57534E]"
                   }`}
                 >
-                  {storageMode === "supabase" ? "Supabase DB" : "Demo DB"}
+                  {storageMode === "supabase"
+                    ? "Supabase DB"
+                    : language === "ml"
+                      ? "ഡെമോ DB"
+                      : "Demo DB"}
                 </span>
               </div>
             </div>
@@ -474,19 +520,23 @@ export function FarmerWhatsAppHub() {
               <button
                 type="button"
                 aria-expanded={extrasOpen}
+                aria-controls="extras-panel"
                 onClick={() => setExtrasOpen((prev) => !prev)}
                 className="inline-flex min-h-[44px] items-center gap-1.5 text-[0.8125rem] font-medium text-[#57534E] transition-colors hover:text-[#1A1A17] active:scale-[0.98]"
               >
                 <span>{copy.farmer.webhookTitle}</span>
                 {extrasOpen ? (
-                  <ChevronUp className="h-4 w-4" strokeWidth={1.75} />
+                  <ChevronUp className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
                 ) : (
-                  <ChevronDown className="h-4 w-4" strokeWidth={1.75} />
+                  <ChevronDown className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
                 )}
               </button>
 
               {extrasOpen ? (
-                <div className="mt-3 space-y-6 rounded-2xl border border-[#E5E0D5] bg-white p-5 text-[0.875rem] leading-relaxed text-[#57534E]">
+                <div
+                  id="extras-panel"
+                  className="mt-3 space-y-6 rounded-2xl border border-[#E5E0D5] bg-white p-5 text-[0.875rem] leading-relaxed text-[#57534E]"
+                >
                   {/* Webhook setup */}
                   <div className="space-y-3">
                     <p>{copy.farmer.webhookDesc}</p>
