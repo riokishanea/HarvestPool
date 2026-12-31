@@ -1,14 +1,9 @@
 import crypto from "crypto";
 import { NextResponse } from "next/server";
-import { getPoolState } from "@/lib/store/pool-store";
-import { buildTwiMLResponse, processWhatsAppMessage } from "@/lib/whatsapp/bot-engine";
+import { getPoolStateAsync } from "@/lib/db/repository";
+import { maskPhone } from "@/lib/db/supabase";
+import { buildTwiMLResponse, processWhatsAppMessageAsync } from "@/lib/whatsapp/bot-engine";
 import type { Language } from "@/types/harvestpool";
-
-function maskPhoneNumber(raw: string): string {
-  const digits = raw.replace(/\D/g, "");
-  if (digits.length < 4) return "Hidden";
-  return `+91 ••••• ${digits.slice(-5)}`;
-}
 
 function safeEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a);
@@ -66,10 +61,10 @@ export async function GET(request: Request) {
 }
 
 /**
- * Unified WhatsApp webhook handler:
- * 1. Twilio WhatsApp Sandbox/Production (form-encoded -> TwiML XML, validates X-Twilio-Signature when TWILIO_AUTH_TOKEN is set)
- * 2. Meta WhatsApp Cloud API (JSON, validates X-Hub-Signature-256 when WHATSAPP_APP_SECRET is set)
- * 3. Built-in Simulator JSON ({ phone, text, language? }) with bounded inputs and masked caller numbers
+ * Unified WhatsApp webhook handler backed by Supabase PostgreSQL (with demo store fallback):
+ * 1. Twilio WhatsApp Sandbox/Production (form-encoded -> TwiML XML)
+ * 2. Meta WhatsApp Cloud API (JSON)
+ * 3. Built-in Simulator JSON ({ phone, text, language? })
  */
 export async function POST(request: Request) {
   const contentType = request.headers.get("content-type") || "";
@@ -87,8 +82,8 @@ export async function POST(request: Request) {
     }
     const from = (form.get("From") || "twilio-farmer").slice(0, 40);
     const body = (form.get("Body") || "").slice(0, 200);
-    const reply = processWhatsAppMessage({
-      phone: maskPhoneNumber(from),
+    const reply = await processWhatsAppMessageAsync({
+      phone: from,
       text: body,
     });
     const xml = buildTwiMLResponse(reply.text);
@@ -137,12 +132,11 @@ export async function POST(request: Request) {
       textObj?.body || btnReply?.id || btnReply?.title || listReply?.id || ""
     ).slice(0, 200);
 
-    const reply = processWhatsAppMessage({
-      phone: maskPhoneNumber(rawFrom),
+    const reply = await processWhatsAppMessageAsync({
+      phone: rawFrom,
       text,
     });
 
-    // Only relay outbound Graph API messages when webhook signature secret is also configured
     const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
     const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
     if (accessToken && phoneNumberId && appSecret) {
@@ -168,7 +162,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: true, reply });
   }
 
-  // 3. Built-in Simulator JSON (bounded inputs, masked phones)
+  // 3. Built-in Simulator JSON
   const phone =
     typeof bodyJson.phone === "string" ? bodyJson.phone.slice(0, 40) : "demo-farmer";
   const text =
@@ -178,22 +172,17 @@ export async function POST(request: Request) {
       ? bodyJson.language
       : undefined;
 
-  const reply = processWhatsAppMessage({ phone, text, language });
-  const rawPool = getPoolState();
+  const reply = await processWhatsAppMessageAsync({ phone, text, language });
+  const poolState = await getPoolStateAsync();
   const maskedPool = {
+    ...poolState,
     config: {
-      ...rawPool.config,
-      entries: rawPool.config.entries.map((e) => ({
-        ...e,
-        phone: maskPhoneNumber(e.phone),
-      })),
+      ...poolState.config,
+      entries: poolState.config.entries.map((e) => ({ ...e, phone: maskPhone(e.phone) })),
     },
     result: {
-      ...rawPool.result,
-      slips: rawPool.result.slips.map((s) => ({
-        ...s,
-        phone: maskPhoneNumber(s.phone),
-      })),
+      ...poolState.result,
+      slips: poolState.result.slips.map((s) => ({ ...s, phone: maskPhone(s.phone) })),
     },
   };
 

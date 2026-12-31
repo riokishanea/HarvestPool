@@ -8,6 +8,21 @@ export type FarmerChannel = "whatsapp" | "krishibhavan-walkin";
 
 export type TrafficLight = "red" | "amber" | "green";
 
+export type StorageMode = "supabase" | "memory-demo";
+
+export interface FarmerRecord {
+  id: string;
+  farmerCode: string;
+  name: string;
+  phoneMasked: string;
+  village: string;
+  panchayat: string;
+  primaryCrop: CropId;
+  landAcres: number;
+  channel: FarmerChannel;
+  createdAt: string;
+}
+
 export interface MandiQuote {
   id: string;
   name: string;
@@ -137,6 +152,7 @@ export interface MarketPulseResult {
 
 export interface PoolFarmerEntry {
   id: string;
+  farmerId?: string;
   name: string;
   phone: string;
   village: string;

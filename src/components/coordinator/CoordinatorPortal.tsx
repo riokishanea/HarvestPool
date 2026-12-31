@@ -47,10 +47,12 @@ export function CoordinatorPortal() {
   const {
     config,
     result,
+    farmers,
+    storageMode,
     isOffline,
-    addFarmer,
-    updateFarmer,
-    removeFarmer,
+    createFarmerProfile,
+    updateFarmerProfile,
+    deleteFarmerProfile,
     selectBid,
     addBid,
     resetPool,
@@ -228,6 +230,16 @@ export function CoordinatorPortal() {
                 : officerId}
             </span>
 
+            <span
+              className={`hidden md:inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                storageMode === "supabase"
+                  ? "bg-[#ECFDF5] text-[#14532D]"
+                  : "bg-[#F2EFE8] text-[#57534E]"
+              }`}
+            >
+              {storageMode === "supabase" ? "Supabase DB" : isMl ? "ഡെമോ DB" : "Demo DB"}
+            </span>
+
             {isOffline ? (
               <span className="text-xs font-medium text-[#9A3412]">
                 {isMl ? "ഓഫ്‌ലൈൻ" : "Offline"}
@@ -366,12 +378,13 @@ export function CoordinatorPortal() {
 
         {activeTab === "farmers" ? (
           <FarmerRegistryTab
-            config={config}
+            farmers={farmers}
             result={result}
             lang={lang}
-            onAddFarmer={addFarmer}
-            onUpdateFarmer={updateFarmer}
-            onRemoveFarmer={removeFarmer}
+            storageMode={storageMode}
+            onCreateFarmer={createFarmerProfile}
+            onUpdateFarmer={updateFarmerProfile}
+            onDeleteFarmer={deleteFarmerProfile}
           />
         ) : null}
 

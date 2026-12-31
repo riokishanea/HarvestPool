@@ -7,9 +7,17 @@ import { evaluateMarketPulse } from "@/lib/finance/market-pulse";
 import { calculateTruckPool, evaluateTruckBids } from "@/lib/finance/truck-pool";
 import { resetPoolState } from "@/lib/store/pool-store";
 import {
+  createFarmerAsync,
+  deleteFarmerAsync,
+  listFarmersAsync,
+  updateFarmerAsync,
+} from "@/lib/db/repository";
+import { hashPhone, maskPhone } from "@/lib/db/supabase";
+import {
   buildTwiMLResponse,
   escapeXml,
   processWhatsAppMessage,
+  processWhatsAppMessageAsync,
 } from "@/lib/whatsapp/bot-engine";
 
 beforeEach(() => {
@@ -204,5 +212,56 @@ describe("WhatsApp bot engine & TwiML escaping", () => {
     const invalidGrade = processWhatsAppMessage({ phone: "u6", text: "audit" });
     expect(invalidGrade.poolMutated).toBeUndefined();
     expect(invalidGrade.text).toContain("Grade A");
+  });
+});
+
+describe("Farmer Database repository & PII masking", () => {
+  it("masks and hashes farmer phone numbers deterministically", () => {
+    expect(maskPhone("+91 98470 11201")).toBe("+91 ••••• 11201");
+    expect(maskPhone("12")).toBe("Hidden");
+    expect(hashPhone("+91 98470 11201")).toBe(hashPhone("919847011201"));
+  });
+
+  it("supports full farmer CRUD with cascading pool entry updates and deletes", async () => {
+    const initial = await listFarmersAsync();
+    expect(initial.farmers.length).toBe(5);
+    expect(initial.storageMode).toBe("memory-demo");
+
+    const created = await createFarmerAsync({
+      name: "Meera Nair",
+      phone: "+91 98470 77889",
+      village: "Tirur",
+      primaryCrop: "tomato",
+      landAcres: 1.25,
+      channel: "krishibhavan-walkin",
+      weightKg: 250,
+      grade: "A",
+    });
+    expect(created.farmer.phoneMasked).toBe("+91 ••••• 77889");
+    expect(created.farmers.length).toBe(6);
+    expect(created.result.totalWeightKg).toBe(2765);
+
+    const updated = await updateFarmerAsync(created.farmer.id, {
+      weightKg: 350,
+      grade: "B",
+    });
+    expect(updated).not.toBeNull();
+    expect(updated!.result.totalWeightKg).toBe(2865);
+
+    const deleted = await deleteFarmerAsync(created.farmer.id);
+    expect(deleted).not.toBeNull();
+    expect(deleted!.farmers.length).toBe(5);
+    expect(deleted!.result.totalWeightKg).toBe(2515);
+  });
+
+  it("persists WhatsApp pool joins into the Farmer DB asynchronously", async () => {
+    const reply = await processWhatsAppMessageAsync({
+      phone: "+91 98470 66554",
+      text: "300 A",
+    });
+    expect(reply.poolMutated).toBe(true);
+    expect(reply.slipText).toContain("HarvestPool Payout Slip");
+    const db = await listFarmersAsync();
+    expect(db.farmers.length).toBeGreaterThanOrEqual(6);
   });
 });

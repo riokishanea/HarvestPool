@@ -2,50 +2,62 @@
 
 import { useMemo, useState } from "react";
 import { Plus, Search, Trash2 } from "lucide-react";
+import { CROP_ORDER, CROP_PRESETS } from "@/constants/crops-and-mandis";
 import { formatINR, formatNumber } from "@/constants/translations";
 import type {
+  CropId,
   FarmerChannel,
+  FarmerRecord,
   Language,
   QualityGrade,
-  TruckPoolConfig,
+  StorageMode,
   TruckPoolResult,
 } from "@/types/harvestpool";
 
 interface FarmerRegistryTabProps {
-  config: TruckPoolConfig;
+  farmers: FarmerRecord[];
   result: TruckPoolResult;
   lang: Language;
-  onAddFarmer: (farmer: {
+  storageMode: StorageMode;
+  onCreateFarmer: (input: {
     name: string;
     phone: string;
     village: string;
-    weightKg: number;
-    grade: QualityGrade;
+    primaryCrop: CropId;
+    landAcres: number;
     channel: FarmerChannel;
+    weightKg?: number;
+    grade?: QualityGrade;
   }) => Promise<void>;
   onUpdateFarmer: (
     id: string,
-    patch: Partial<{ weightKg: number; grade: QualityGrade }>
+    patch: Partial<{
+      weightKg: number;
+      grade: QualityGrade;
+    }>
   ) => Promise<void>;
-  onRemoveFarmer: (id: string) => Promise<void>;
+  onDeleteFarmer: (id: string) => Promise<void>;
 }
 
 const EMPTY_FORM = {
   name: "",
   phone: "",
   village: "Kuttippuram",
+  primaryCrop: "tomato" as CropId,
+  landAcres: "1.5",
+  channel: "krishibhavan-walkin" as FarmerChannel,
   weightKg: "300",
   grade: "A" as QualityGrade,
-  channel: "krishibhavan-walkin" as FarmerChannel,
 };
 
 export function FarmerRegistryTab({
-  config,
+  farmers,
   result,
   lang,
-  onAddFarmer,
+  storageMode,
+  onCreateFarmer,
   onUpdateFarmer,
-  onRemoveFarmer,
+  onDeleteFarmer,
 }: FarmerRegistryTabProps) {
   const isMl = lang === "ml";
   const [query, setQuery] = useState("");
@@ -54,42 +66,53 @@ export function FarmerRegistryTab({
   const [form, setForm] = useState(EMPTY_FORM);
   const [formError, setFormError] = useState("");
 
-  const slipMap = useMemo(
-    () => new Map(result.slips.map((s) => [s.entryId, s])),
+  // Map active truck slip to farmer profile (by name+phone or id match)
+  const slipByFarmerName = useMemo(
+    () => new Map(result.slips.map((s) => [`${s.name.toLowerCase()}|${s.phone}`, s])),
     [result.slips]
   );
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return config.entries.filter((entry) => {
-      if (channelFilter !== "all" && entry.channel !== channelFilter) return false;
+    return farmers.filter((f) => {
+      if (channelFilter !== "all" && f.channel !== channelFilter) return false;
       if (!q) return true;
       return (
-        entry.name.toLowerCase().includes(q) ||
-        entry.village.toLowerCase().includes(q) ||
-        entry.phone.toLowerCase().includes(q)
+        f.name.toLowerCase().includes(q) ||
+        f.village.toLowerCase().includes(q) ||
+        f.farmerCode.toLowerCase().includes(q) ||
+        f.phoneMasked.toLowerCase().includes(q)
       );
     });
-  }, [channelFilter, config.entries, query]);
+  }, [channelFilter, farmers, query]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const weightKg = Number(form.weightKg);
     if (!form.name.trim()) {
       setFormError(isMl ? "കർഷകന്റെ പേര് നൽകുക." : "Enter farmer name.");
       return;
     }
-    if (!Number.isFinite(weightKg) || weightKg <= 0 || weightKg > 10000) {
-      setFormError(isMl ? "ശരിയായ ഭാരം നൽകുക (1–10,000 kg)." : "Enter valid weight (1–10,000 kg).");
+    const landAcres = Number(form.landAcres);
+    if (!Number.isFinite(landAcres) || landAcres <= 0 || landAcres > 500) {
+      setFormError(isMl ? "ശരിയായ സ്ഥലം നൽകുക." : "Enter valid land area (0.1–500 ac).");
       return;
     }
-    await onAddFarmer({
+    const rawWeight = form.weightKg.trim();
+    const weightKg = rawWeight === "" ? undefined : Number(rawWeight);
+    if (weightKg !== undefined && (!Number.isFinite(weightKg) || weightKg <= 0 || weightKg > 10000)) {
+      setFormError(isMl ? "ശരിയായ ഭാരം നൽകുക." : "Enter valid weight (1–10,000 kg) or leave empty.");
+      return;
+    }
+
+    await onCreateFarmer({
       name: form.name.trim(),
       phone: form.phone.trim() || "+91 98470 00000",
       village: form.village.trim() || "Kuttippuram",
+      primaryCrop: form.primaryCrop,
+      landAcres,
+      channel: form.channel,
       weightKg,
       grade: form.grade,
-      channel: form.channel,
     });
     setForm(EMPTY_FORM);
     setFormError("");
@@ -109,13 +132,23 @@ export function FarmerRegistryTab({
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={isMl ? "തിരയുക..." : "Search farmer or village"}
+            placeholder={isMl ? "പേര്, ID, ഗ്രാമം..." : "Search name, ID or village"}
             aria-label="Search farmers"
             className="w-full min-h-[44px] sm:min-h-[38px] rounded-lg border border-[#D5CEC0] bg-[#F8F6F1] pl-9 pr-3 text-base text-[#1A1A17]"
           />
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <span className="hidden lg:inline text-xs text-[#57534E]">
+            {storageMode === "supabase"
+              ? isMl
+                ? "Supabase PostgreSQL"
+                : "Supabase PostgreSQL"
+              : isMl
+                ? "ഡെമോ സ്റ്റോർ (Supabase കണക്ട് ചെയ്യൂ)"
+                : "Demo store (add Supabase keys to persist)"}
+          </span>
+
           <div className="inline-flex rounded-lg bg-[#F2EFE8] p-1">
             {(
               [
@@ -150,18 +183,25 @@ export function FarmerRegistryTab({
         </div>
       </div>
 
-      {/* Inline Add Farmer Form */}
+      {/* Inline Add Farmer DB Form */}
       {showAddForm ? (
         <form
           onSubmit={(e) => void handleSubmit(e)}
           className="border-b border-[#E5E0D5] bg-[#F8F6F1] px-4 py-4 sm:px-5 space-y-3"
         >
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <input
               type="text"
-              placeholder={isMl ? "പേര്" : "Farmer name"}
+              placeholder={isMl ? "പേര് *" : "Farmer name *"}
               value={form.name}
               onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))}
+              className="min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17]"
+            />
+            <input
+              type="tel"
+              placeholder={isMl ? "ഫോൺ നമ്പർ" : "Phone (stored masked)"}
+              value={form.phone}
+              onChange={(e) => setForm((p) => ({ ...p, phone: e.target.value }))}
               className="min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17]"
             />
             <input
@@ -171,10 +211,44 @@ export function FarmerRegistryTab({
               onChange={(e) => setForm((p) => ({ ...p, village: e.target.value }))}
               className="min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17]"
             />
+            <select
+              value={form.primaryCrop}
+              onChange={(e) => setForm((p) => ({ ...p, primaryCrop: e.target.value as CropId }))}
+              aria-label="Primary crop"
+              className="min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17]"
+            >
+              {CROP_ORDER.map((id) => (
+                <option key={id} value={id}>
+                  {isMl ? CROP_PRESETS[id].nameMl : CROP_PRESETS[id].name}
+                </option>
+              ))}
+            </select>
+            <input
+              type="number"
+              inputMode="decimal"
+              step="0.1"
+              placeholder={isMl ? "സ്ഥലം (ഏക്കർ)" : "Land (acres)"}
+              value={form.landAcres}
+              onChange={(e) => setForm((p) => ({ ...p, landAcres: e.target.value }))}
+              className="min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
+            />
+            <select
+              value={form.channel}
+              onChange={(e) =>
+                setForm((p) => ({ ...p, channel: e.target.value as FarmerChannel }))
+              }
+              aria-label="Access channel"
+              className="min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17]"
+            >
+              <option value="krishibhavan-walkin">
+                {isMl ? "നേരിട്ട് (സ്മാർട്ട്ഫോൺ ഇല്ല)" : "Walk-in (No Smartphone)"}
+              </option>
+              <option value="whatsapp">WhatsApp Bot</option>
+            </select>
             <input
               type="number"
               inputMode="numeric"
-              placeholder={isMl ? "ഭാരം (kg)" : "Weight (kg)"}
+              placeholder={isMl ? "ട്രക്ക് ഭാരം kg (ഓപ്ഷണൽ)" : "Truck lot kg (optional)"}
               value={form.weightKg}
               onChange={(e) => setForm((p) => ({ ...p, weightKg: e.target.value }))}
               className="min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17] tabular-nums"
@@ -188,19 +262,6 @@ export function FarmerRegistryTab({
               <option value="A">{isMl ? "ഗ്രേഡ് A" : "Grade A"}</option>
               <option value="B">{isMl ? "ഗ്രേഡ് B" : "Grade B"}</option>
             </select>
-            <select
-              value={form.channel}
-              onChange={(e) =>
-                setForm((p) => ({ ...p, channel: e.target.value as FarmerChannel }))
-              }
-              aria-label="Channel"
-              className="min-h-[44px] rounded-lg border border-[#D5CEC0] bg-white px-3 text-base text-[#1A1A17]"
-            >
-              <option value="krishibhavan-walkin">
-                {isMl ? "നേരിട്ട് (സ്മാർട്ട്ഫോൺ ഇല്ല)" : "Walk-in (No Smartphone)"}
-              </option>
-              <option value="whatsapp">WhatsApp Bot</option>
-            </select>
           </div>
           {formError ? <p className="text-xs font-medium text-[#991B1B]">{formError}</p> : null}
           <div className="flex gap-2">
@@ -208,7 +269,7 @@ export function FarmerRegistryTab({
               type="submit"
               className="min-h-[44px] sm:min-h-[38px] px-4 rounded-lg bg-[#14532D] text-white text-sm font-medium active:scale-[0.98] cursor-pointer"
             >
-              {isMl ? "സേവ്" : "Save Farmer"}
+              {isMl ? "സേവ്" : "Save to Farmer DB"}
             </button>
             <button
               type="button"
@@ -221,13 +282,13 @@ export function FarmerRegistryTab({
         </form>
       ) : null}
 
-      {/* Simplified 4-Column Farmer List */}
+      {/* Clean 4-Column Farmer DB Table */}
       <div className="overflow-x-auto overscroll-x-contain">
         <table className="w-full text-left border-collapse">
           <thead>
             <tr className="border-b border-[#E5E0D5] bg-[#F8F6F1] text-xs font-medium text-[#57534E]">
               <th className="px-4 py-2.5 sm:px-5">{isMl ? "കർഷകൻ" : "Farmer"}</th>
-              <th className="px-4 py-2.5">{isMl ? "വിളവ്" : "Harvest Lot"}</th>
+              <th className="px-4 py-2.5">{isMl ? "കൃഷിയും ലോഡും" : "Farm & Lot"}</th>
               <th className="px-4 py-2.5">{isMl ? "തുക" : "Net Payout"}</th>
               <th className="px-4 py-2.5 sm:px-5 text-right">{isMl ? "നീക്കുക" : "Remove"}</th>
             </tr>
@@ -240,50 +301,70 @@ export function FarmerRegistryTab({
                 </td>
               </tr>
             ) : (
-              filtered.map((entry) => {
-                const slip = slipMap.get(entry.id);
+              filtered.map((farmer) => {
+                const slip = slipByFarmerName.get(
+                  `${farmer.name.toLowerCase()}|${farmer.phoneMasked}`
+                );
+                const crop = CROP_PRESETS[farmer.primaryCrop] ?? CROP_PRESETS.tomato;
                 return (
-                  <tr key={entry.id} className="bg-white">
+                  <tr key={farmer.id} className="bg-white">
                     <td className="px-4 py-3 sm:px-5">
-                      <div className="text-sm font-medium text-[#1A1A17]">{entry.name}</div>
-                      <div className="text-xs text-[#57534E]">
-                        {entry.village} · {entry.channel === "whatsapp" ? "WhatsApp" : isMl ? "നേരിട്ട്" : "Walk-in"}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-medium text-[#1A1A17]">{farmer.name}</span>
+                        <span className="font-mono text-[11px] text-[#57534E]">
+                          {farmer.farmerCode}
+                        </span>
+                      </div>
+                      <div className="text-xs text-[#57534E] tabular-nums">
+                        {farmer.village} · {farmer.phoneMasked} ·{" "}
+                        {farmer.channel === "whatsapp" ? "WhatsApp" : isMl ? "നേരിട്ട്" : "Walk-in"}
                       </div>
                     </td>
                     <td className="px-4 py-3">
-                      <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
-                        <span className="font-medium text-[#1A1A17]">
-                          {formatNumber(entry.weightKg)} kg
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void onUpdateFarmer(entry.id, {
-                              grade: entry.grade === "A" ? "B" : "A",
-                            })
-                          }
-                          aria-label={`Toggle grade for ${entry.name}`}
-                          className="min-h-[36px] sm:min-h-[28px] rounded-md bg-[#F2EFE8] px-2 font-medium text-[#14532D] hover:bg-[#E5E0D5] active:scale-[0.98] cursor-pointer"
-                        >
-                          {isMl ? "ഗ്രേഡ്" : "Grade"} {entry.grade}
-                        </button>
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 tabular-nums">
-                      <div className="text-sm font-semibold text-[#1A1A17]">
-                        {slip ? formatINR(Math.round(slip.netPayout)) : "—"}
+                      <div className="text-xs text-[#57534E] tabular-nums">
+                        {isMl ? crop.nameMl : crop.name} · {formatNumber(farmer.landAcres, 2)} ac
                       </div>
                       {slip ? (
-                        <div className="text-xs font-medium text-[#14532D]">
-                          +{formatINR(Math.round(slip.extraProfitVsBroker))}
+                        <div className="mt-1 flex flex-wrap items-center gap-2 text-xs tabular-nums">
+                          <span className="font-medium text-[#1A1A17]">
+                            {formatNumber(slip.weightKg)} kg
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void onUpdateFarmer(farmer.id, {
+                                grade: slip.grade === "A" ? "B" : "A",
+                              })
+                            }
+                            aria-label={`Toggle grade for ${farmer.name}`}
+                            className="min-h-[36px] sm:min-h-[26px] rounded-md bg-[#F2EFE8] px-2 font-medium text-[#14532D] hover:bg-[#E5E0D5] active:scale-[0.98] cursor-pointer"
+                          >
+                            {isMl ? "ഗ്രേഡ്" : "Grade"} {slip.grade}
+                          </button>
                         </div>
                       ) : null}
+                    </td>
+                    <td className="px-4 py-3 tabular-nums">
+                      {slip ? (
+                        <>
+                          <div className="text-sm font-semibold text-[#1A1A17]">
+                            {formatINR(Math.round(slip.netPayout))}
+                          </div>
+                          <div className="text-xs font-medium text-[#14532D]">
+                            +{formatINR(Math.round(slip.extraProfitVsBroker))}
+                          </div>
+                        </>
+                      ) : (
+                        <span className="text-xs text-[#57534E]">
+                          {isMl ? "ട്രക്കിൽ ഇല്ല" : "Not in truck"}
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-3 sm:px-5 text-right">
                       <button
                         type="button"
-                        onClick={() => void onRemoveFarmer(entry.id)}
-                        aria-label={`Remove ${entry.name}`}
+                        onClick={() => void onDeleteFarmer(farmer.id)}
+                        aria-label={`Remove ${farmer.name}`}
                         className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] sm:min-h-[34px] sm:min-w-[34px] rounded-lg text-[#57534E] hover:bg-[#FEF2F2] hover:text-[#991B1B] active:scale-[0.98] cursor-pointer"
                       >
                         <Trash2 className="h-4 w-4" strokeWidth={1.75} />

@@ -6,6 +6,12 @@ import { calculateBreakeven } from "@/lib/finance/breakeven";
 import { evaluateMarketPulse } from "@/lib/finance/market-pulse";
 import { formatWhatsAppPayoutSlip } from "@/lib/finance/truck-pool";
 import {
+  addLotToPoolAsync,
+  getBotSessionAsync,
+  getPoolStateAsync,
+  setBotSessionAsync,
+} from "@/lib/db/repository";
+import {
   addFarmerToPool,
   getBotSession,
   getPoolState,
@@ -791,4 +797,72 @@ export function escapeXml(str: string): string {
 
 export function buildTwiMLResponse(message: string): string {
   return `<?xml version="1.0" encoding="UTF-8"?><Response><Message>${escapeXml(message)}</Message></Response>`;
+}
+
+/**
+ * Async wrapper that persists WhatsApp sessions and truck-pool joins
+ * to Supabase PostgreSQL when configured (falls back cleanly to memory demo store).
+ */
+export async function processWhatsAppMessageAsync(params: {
+  phone: string;
+  text: string;
+  language?: Language;
+}): Promise<WhatsAppBotReply> {
+  const sessionBefore = await getBotSessionAsync(params.phone);
+  setBotSession(params.phone, sessionBefore);
+
+  const reply = processWhatsAppMessage(params);
+
+  if (reply.poolMutated) {
+    const raw = params.text.trim();
+    const joinShortcut = raw.toLowerCase().match(/^(\d{2,5})\s*(?:kg)?\s*([ab])$/i);
+    if (joinShortcut) {
+      const weight = Number(joinShortcut[1]);
+      const grade = joinShortcut[2].toUpperCase() as QualityGrade;
+      const updated = await addLotToPoolAsync({
+        name: "WhatsApp Farmer",
+        phone: params.phone,
+        village: "Kuttippuram",
+        weightKg: weight,
+        grade,
+        channel: "whatsapp",
+      });
+      const slip = updated.result.slips.find((s) => s.entryId === updated.addedId);
+      const slipText = slip
+        ? formatWhatsAppPayoutSlip(slip, updated.config, reply.language)
+        : reply.slipText;
+      await setBotSessionAsync(params.phone, { language: reply.language, flow: "idle" });
+      return {
+        ...reply,
+        slipText,
+        text: slipText
+          ? reply.language === "ml"
+            ? `*നിങ്ങൾ കൃഷിഭവൻ ട്രക്കിൽ ചേർന്നു!*\nപുതിയ ലോഡ്: ${formatNumber(updated.result.totalWeightKg)} kg · വാടക: ${formatINR(updated.result.pooledFreightPerKg, 2)}/kg\n\n${slipText}`
+            : `*Added to Krishi Bhavan Shared Truck!*\nLive Load: ${formatNumber(updated.result.totalWeightKg)} kg · Freight: ${formatINR(updated.result.pooledFreightPerKg, 2)}/kg\n\n${slipText}`
+          : reply.text,
+      };
+    } else if (sessionBefore.flow === "pool_name") {
+      const updated = await addLotToPoolAsync({
+        name: raw || "WhatsApp Farmer",
+        phone: params.phone,
+        village: "Kuttippuram",
+        weightKg: sessionBefore.weightKg ?? 400,
+        grade: sessionBefore.grade ?? "A",
+        channel: "whatsapp",
+      });
+      const slip = updated.result.slips.find((s) => s.entryId === updated.addedId);
+      if (slip) {
+        reply.slipText = formatWhatsAppPayoutSlip(slip, updated.config, reply.language);
+      }
+    }
+  } else {
+    // Sync latest menu pool count when Supabase is active
+    const pool = await getPoolStateAsync();
+    if (reply.channelHint === "menu" && pool.storageMode === "supabase") {
+      setBotSession(params.phone, getBotSession(params.phone));
+    }
+  }
+
+  await setBotSessionAsync(params.phone, getBotSession(params.phone));
+  return reply;
 }

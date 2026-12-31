@@ -1,33 +1,40 @@
 # HarvestPool — Farm-Economics Co-Pilot
 
-A bilingual (**English + മലയാളം**), 100% deterministic farm-economics co-pilot built around **two real-world users** using a **100% open-source & free-tier stack**:
+A bilingual (**English + മലയാളം**), 100% deterministic farm-economics co-pilot built around **two real-world users** on a **100% open-source & free-tier stack**:
 
 1. **Smallholder Farmers (`/` — WhatsApp Bot Only)**
-   - Zero extra app to install or learn. Tap-only buttons in **English** or **മലയാളം** (+ built-in free browser Read Aloud) deliver:
-     - Breakeven floor (`₹/kg`) & consumer-rupee share check
-     - Nearby mandi rates after freight (Local Broker vs 4 regional mandis)
-     - Joining the Krishi Bhavan 48-hour shared truck pool with itemized Splitwise-style payout slips
-     - APMC / VFPCK buyer bill auditor (exposes illegal commissions, fake moisture cuts, inflated handling, and arithmetic tampering)
-   - Powered by a single deterministic engine serving both the built-in interactive WhatsApp simulator and `/api/whatsapp/webhook` (**Meta WhatsApp Cloud API** & **Twilio WhatsApp Sandbox**).
-   - **Phase 2 (Non-Smartphone Farmers):** Toll-free Malayalam Voice AI (Bhashini Govt Indic Speech API) + SMS slip + e-NWR split-selling.
-
+   - No extra app to install. Tap-only buttons in English or Malayalam (+ free browser Read Aloud) deliver breakeven checks, nearby mandi comparisons, shared village truck pooling, and APMC/VFPCK buyer bill audits.
 2. **Krishi Bhavan / FPO Coordinators (`/coordinator` — Official Web Dashboard)**
-   - Role-gated official portal (1-click demo login: **`KB-KTP-01`** · Kuttippuram Krishi Bhavan).
-   - Manages **transporter truck bids**, selects the winning lowest `₹/kg` bid, monitors truck capacity/overflow & low-fill thresholds, manages the **village farmer registry** (including walk-in non-smartphone farmers), runs **Breakeven & 4-Mandi Market Pulse**, audits buyer slips against configurable **APMC/VFPCK norms**, and dispatches WhatsApp or printable counter slips.
+   - Role-gated official portal (demo ID: **`KB-KTP-01`**) to manage the **Farmer Database**, compare/select **transporter truck bids**, run **Breakeven & Market Pulse**, audit buyer bills, and dispatch WhatsApp or printable counter slips.
 
 ---
 
-## 100% Free / Free-Tier Stack
+## Backend & Supabase PostgreSQL Farmer Database
 
-| Layer | Choice | Cost |
-| --- | --- | --- |
-| App Framework & UI | Next.js App Router, React, TypeScript, Tailwind CSS v4, `lucide-react` | Free (MIT) |
-| Tests | Vitest | Free (MIT) |
-| Farmer Channel | Built-in WhatsApp Simulator + `wa.me` share links | Free forever |
-| Live WhatsApp API | Meta WhatsApp Cloud API (free user-initiated service replies) or Twilio Sandbox (free trial) | Free tier |
-| Read Aloud | Browser Web Speech API (`window.speechSynthesis`) | Free built-in |
-| Data Storage | Local-first `globalThis` + `localStorage` fallback (upgradeable to Supabase Free Tier) | Free |
-| Phase 2 Voice / Feeds | Bhashini (Govt Indic Speech API) + data.gov.in / Agmarknet | Free public APIs |
+Next.js App Router API routes backed by **Supabase PostgreSQL (Free Tier)** with **Row Level Security (RLS)** enabled on every table:
+
+- **`public.farmers`** — master farmer records (`farmer_code`, `name`, `phone_masked`, `phone_hash`, `village`, `panchayat`, `primary_crop`, `land_acres`, `channel`)
+- **`public.truck_pools`** — active 48h village pool config & mandi rates
+- **`public.truck_bids`** — competing transporter quotes linked to `pool_id`
+- **`public.pool_entries`** — harvest lots linked to `farmer_id` & `pool_id`
+- **`public.whatsapp_sessions`** — persistent bilingual WhatsApp bot sessions
+
+### API Endpoints
+- `GET / POST / PATCH / DELETE /api/farmers` — Farmer Database CRUD
+- `GET / POST /api/pool` — Truck bids, active pool lots, and deterministic calculations
+- `GET / POST /api/whatsapp/webhook` — Meta Cloud API (24h free user-initiated replies), Twilio Sandbox, and Simulator JSON
+
+### Connect Your Free Supabase Project (2 Minutes)
+1. Create a free project at [supabase.com](https://supabase.com).
+2. Open **SQL Editor** and run [supabase/migrations/20261231000000_harvestpool_init.sql](supabase/migrations/20261231000000_harvestpool_init.sql) (creates all 5 tables, indexes, RLS policies, and seeds the 5 demo Kerala farmers & 3 truck bids).
+3. Copy `.env.example` → `.env.local` (or Vercel Environment Variables) and add:
+   ```env
+   NEXT_PUBLIC_SUPABASE_URL=https://<your-ref>.supabase.co
+   SUPABASE_SECRET_KEY=<your-server-only-secret-or-service-role-key>
+   ```
+   > **Security:** Never expose `SUPABASE_SECRET_KEY` with a `NEXT_PUBLIC_` prefix. RLS denies direct `anon`/`authenticated` Data API reads; only server-side Next.js API routes query the DB.
+
+Without Supabase env vars, the app runs seamlessly against an in-memory demo store labeled **Demo DB**.
 
 ---
 
@@ -36,33 +43,8 @@ A bilingual (**English + മലയാളം**), 100% deterministic farm-economic
 ```bash
 npm install
 npm run dev      # Start local dev server
-npm test         # Run Vitest unit & bot engine tests
+npm test         # Run Vitest unit, DB repository & bot engine tests
+npm run lint     # Run ESLint
 npm run build    # Production build + TypeScript check
 npm run start    # Run production server
 ```
-
-## Routes
-
-- `/` — **Farmer WhatsApp Bot Hub** (default landing route)
-- `/coordinator` — **Official Krishi Bhavan / FPO Coordinator Dashboard** (`KB-KTP-01` demo ID)
-- `GET /api/pool` & `POST /api/pool` — Live shared truck pool, farmer registry & transporter bids API
-- `GET /api/whatsapp/webhook` — Meta WhatsApp Cloud API verification challenge (`WHATSAPP_VERIFY_TOKEN`, default `harvestpool-verify`)
-- `POST /api/whatsapp/webhook` — Unified handler for **Twilio form-encoded TwiML**, **Meta Cloud API JSON**, and **Simulator JSON**
-
-## Optional Environment Variables (`.env.local`)
-
-Copy `.env.example` to `.env.local` only when connecting a live Meta or Twilio WhatsApp number:
-
-- `WHATSAPP_VERIFY_TOKEN` — Meta webhook verification token (defaults to `harvestpool-verify`)
-- `WHATSAPP_ACCESS_TOKEN` — Meta WhatsApp Cloud API bearer token
-- `WHATSAPP_PHONE_NUMBER_ID` — Meta WhatsApp Business phone number ID
-- `TWILIO_AUTH_TOKEN` — Optional Twilio webhook auth token
-
-## Worked Example (Verified by Vitest)
-
-400 kg Grade A Tomatoes (`₹60/kg` city retail, `₹3,500` winning 3T Eicher bid across 5 farmers totaling `2,515 kg` → `₹1.39/kg` freight):
-- Local Broker (`₹18/kg`): **₹7,200** (`30%` consumer share)
-- Solo City Haul (`₹32/kg`, `-₹3,500` truck): **₹9,300**
-- Pooled 5-Farmer Truck (`₹1.39/kg` freight + `2%` fee): **₹11,987** (**+₹4,787** extra profit/lot)
-
-> All reference prices are indicative APMC/VFPCK/RBI benchmarks for local-first demonstration; zero external PII is stored.
