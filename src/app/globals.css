@@ -1,0 +1,84 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: "Plus Jakarta Sans", "Noto Sans Malayalam", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+html {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+  color-scheme: light;
+}
+
+body {
+  font-family: "Plus Jakarta Sans", "Noto Sans Malayalam", system-ui, -apple-system, sans-serif;
+  background-color: #f8f6f1;
+  color: #1a1a17;
+  caret-color: #14532d;
+}
+
+/* Mobile-native rule: prevent iOS zoom on focused inputs */
+input,
+textarea,
+select {
+  font-size: 16px;
+}
+
+/* Native-feeling taps & no accidental selection on interactive chrome */
+button,
+a,
+[role="button"] {
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Accessible themed focus rings */
+:focus-visible {
+  outline: 2px solid #14532d;
+  outline-offset: 2px;
+}
+
+.overscroll-contain-y {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle custom scrollbars for chat/tables */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #d5cec0;
+  border-radius: 9999px;
+}
+
+@media print {
+  body {
+    background: #ffffff;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only-slip {
+    display: block !important;
+    border: 1px solid #1a1a17;
+    padding: 16px;
+    font-family: ui-monospace, monospace;
+    white-space: pre-wrap;
+    color: #000000;
+  }
+}

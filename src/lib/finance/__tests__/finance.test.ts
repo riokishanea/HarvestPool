@@ -1,0 +1,208 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { BILL_AUDIT_PRESETS } from "@/constants/apmc-rules";
+import { CROP_PRESETS, DEFAULT_TOMATO_POOL } from "@/constants/crops-and-mandis";
+import { auditBuyerBill } from "@/lib/finance/auditor";
+import { calculateBreakeven } from "@/lib/finance/breakeven";
+import { evaluateMarketPulse } from "@/lib/finance/market-pulse";
+import { calculateTruckPool, evaluateTruckBids } from "@/lib/finance/truck-pool";
+import { resetPoolState } from "@/lib/store/pool-store";
+import {
+  buildTwiMLResponse,
+  escapeXml,
+  processWhatsAppMessage,
+} from "@/lib/whatsapp/bot-engine";
+
+beforeEach(() => {
+  resetPoolState();
+});
+
+describe("Report worked example — 400 kg Tomatoes", () => {
+  it("reproduces exact broker, solo, pooled freight, net payout, and +₹4,787 extra profit", () => {
+    const poolResult = calculateTruckPool(DEFAULT_TOMATO_POOL);
+    expect(poolResult.totalWeightKg).toBe(2515);
+    expect(poolResult.pooledFreightPerKg).toBeCloseTo(1.39, 2);
+
+    const ramesh = poolResult.slips.find((s) => s.entryId === "f-ramesh");
+    expect(ramesh).toBeDefined();
+    expect(ramesh!.grossPayout).toBe(12800);
+    expect(ramesh!.localBrokerEquivalent).toBe(7200);
+    expect(ramesh!.soloNetEquivalent).toBe(9300);
+    expect(Math.round(ramesh!.netPayout)).toBe(11987);
+    expect(Math.round(ramesh!.extraProfitVsBroker)).toBe(4787);
+
+    const pulse = evaluateMarketPulse({
+      cropId: "tomato",
+      yieldKg: 400,
+      grade: "A",
+      localBrokerRatePerKg: 18,
+      cityRetailRatePerKg: 60,
+      mandis: CROP_PRESETS.tomato.mandis,
+      pooledFreightPerKg: poolResult.pooledFreightPerKg,
+    });
+    expect(pulse.netBestMandi.id).toBe("ernakulam");
+    expect(pulse.workedComparison.localBrokerNet).toBe(7200);
+    expect(pulse.workedComparison.soloBestNet).toBe(9300);
+    expect(Math.round(pulse.workedComparison.pooledBestNet)).toBe(11987);
+    expect(Math.round(pulse.workedComparison.extraProfitVsBroker)).toBe(4787);
+  });
+});
+
+describe("Breakeven calculator", () => {
+  it("computes traffic-light thresholds accurately", () => {
+    const base = {
+      cropId: "tomato" as const,
+      yieldKg: 400,
+      seeds: 1200,
+      fertilizer: 1900,
+      labor: 2600,
+      other: 1100, // total 6800 -> floor 17.00/kg
+      bestMandiRatePerKg: 32,
+      cityRetailRatePerKg: 60,
+    };
+
+    const red = calculateBreakeven({ ...base, localBrokerRatePerKg: 15 });
+    expect(red.breakevenPerKg).toBe(17);
+    expect(red.trafficLight).toBe("red");
+
+    const amber = calculateBreakeven({ ...base, localBrokerRatePerKg: 18 });
+    expect(amber.trafficLight).toBe("amber");
+    expect(amber.farmerShareAtBrokerPct).toBeCloseTo(30, 1);
+
+    const green = calculateBreakeven({ ...base, localBrokerRatePerKg: 25 });
+    expect(green.trafficLight).toBe("green");
+  });
+
+  it("guards against zero and negative inputs without NaN/Infinity", () => {
+    const result = calculateBreakeven({
+      cropId: "tomato",
+      yieldKg: 0,
+      seeds: -100,
+      fertilizer: 0,
+      labor: 0,
+      other: 0,
+      localBrokerRatePerKg: 0,
+      bestMandiRatePerKg: 0,
+      cityRetailRatePerKg: 0,
+    });
+    expect(Number.isFinite(result.breakevenPerKg)).toBe(true);
+    expect(Number.isFinite(result.farmerShareAtBrokerPct)).toBe(true);
+    expect(result.totalCost).toBe(0);
+    expect(result.trafficLight).toBe("red");
+  });
+});
+
+describe("Truck bidding & pool invariants", () => {
+  it("selects lowest fitting bid and flags undersized vehicles", () => {
+    const evals = evaluateTruckBids(DEFAULT_TOMATO_POOL.bids, 2515);
+    const eicher3500 = evals.find((e) => e.bid.id === "bid-eicher-3500");
+    const greenline4200 = evals.find((e) => e.bid.id === "bid-greenline-4200");
+    const bolero2400 = evals.find((e) => e.bid.id === "bid-bolero-2400");
+
+    expect(eicher3500?.isLowestFitting).toBe(true);
+    expect(eicher3500?.fitsCurrentLoad).toBe(true);
+    expect(eicher3500?.savingsVsHighestBid).toBe(700);
+    expect(greenline4200?.isLowestFitting).toBe(false);
+    expect(bolero2400?.fitsCurrentLoad).toBe(false);
+    expect(bolero2400?.overflowKg).toBe(1015);
+  });
+
+  it("conserves allocated freight and separates Grade A vs Grade B pricing", () => {
+    const result = calculateTruckPool(DEFAULT_TOMATO_POOL);
+    const freightSum = result.slips.reduce((sum, s) => sum + s.freightShare, 0);
+    expect(Math.abs(freightSum - DEFAULT_TOMATO_POOL.truckHireCost)).toBeLessThan(0.01);
+
+    const gradeA = result.slips.find((s) => s.grade === "A")!;
+    const gradeB = result.slips.find((s) => s.grade === "B")!;
+    expect(gradeA.ratePerKg).toBe(32);
+    expect(gradeB.ratePerKg).toBe(26);
+    expect(result.avgFreightDropPct).toBeGreaterThan(70);
+  });
+
+  it("detects over-capacity overflow and low-fill warnings", () => {
+    const overloaded = calculateTruckPool({
+      ...DEFAULT_TOMATO_POOL,
+      entries: [
+        ...DEFAULT_TOMATO_POOL.entries,
+        {
+          id: "f-extra",
+          name: "Extra Farmer",
+          phone: "+91 98470 99999",
+          village: "Tirur",
+          weightKg: 700,
+          grade: "A",
+          channel: "whatsapp",
+          joinedAt: "2026-12-31T11:00:00+05:30",
+        },
+      ],
+    });
+    expect(overloaded.isOverCapacity).toBe(true);
+    expect(overloaded.overflowKg).toBe(215);
+
+    const lowFill = calculateTruckPool({
+      ...DEFAULT_TOMATO_POOL,
+      entries: [DEFAULT_TOMATO_POOL.entries[0]], // 400 kg -> ₹8.75/kg
+    });
+    expect(lowFill.isLowFill).toBe(true);
+    expect(lowFill.minKgForTargetFreight).toBe(1750);
+  });
+});
+
+describe("APMC / VFPCK buyer bill auditor", () => {
+  it("flags illegal commission, moisture cut, handling fees, and arithmetic discrepancy", () => {
+    const result = auditBuyerBill(BILL_AUDIT_PRESETS["unfair-broker"].input);
+    expect(result.verdict).toBe("overcharged");
+    expect(result.flags.every((f) => f.severity === "violation")).toBe(true);
+    expect(result.totalIllegalOvercharge).toBeGreaterThan(1500);
+  });
+
+  it("passes fair regulated slip with zero illegal overcharges", () => {
+    const result = auditBuyerBill(BILL_AUDIT_PRESETS["fair-apmc"].input);
+    expect(result.verdict).toBe("clean");
+    expect(result.totalIllegalOvercharge).toBe(0);
+  });
+});
+
+describe("WhatsApp bot engine & TwiML escaping", () => {
+  it("returns bilingual menu, switches to Malayalam, and handles shortcuts", () => {
+    const menu = processWhatsAppMessage({ phone: "u1", text: "hi" });
+    expect(menu.language).toBe("en");
+    expect(menu.quickReplies.length).toBeGreaterThanOrEqual(4);
+
+    const ml = processWhatsAppMessage({ phone: "u1", text: "ml" });
+    expect(ml.language).toBe("ml");
+    expect(ml.text).toContain("HarvestPool");
+
+    const be = processWhatsAppMessage({ phone: "u2", text: "tomato 400" });
+    expect(be.text).toContain("17.00");
+    expect(be.text).toContain("Ernakulam Market");
+  });
+
+  it("mutates live truck pool when joining and returns an itemized payout slip", () => {
+    const join = processWhatsAppMessage({ phone: "u3", text: "400 A" });
+    expect(join.poolMutated).toBe(true);
+    expect(join.slipText).toContain("HarvestPool Payout Slip");
+    expect(join.text).toContain("2,915");
+  });
+
+  it("audits sample slip and escapes TwiML XML safely", () => {
+    const sample = processWhatsAppMessage({ phone: "u4", text: "sample" });
+    expect(sample.slipText).toContain("ILLEGAL OVERCHARGE");
+
+    expect(escapeXml('<tag attr="1">&\'2\'</tag>')).toBe(
+      "&lt;tag attr=&quot;1&quot;&gt;&amp;&apos;2&apos;&lt;/tag&gt;"
+    );
+    const twiml = buildTwiMLResponse("₹11,987 & <ok>");
+    expect(twiml).toContain("<Message>₹11,987 &amp; &lt;ok&gt;</Message>");
+  });
+
+  it("ignores zero-weight shortcuts and does not intercept guided flows", () => {
+    const zero = processWhatsAppMessage({ phone: "u5", text: "tomato 0" });
+    expect(zero.channelHint).toBe("menu");
+
+    processWhatsAppMessage({ phone: "u6", text: "2" }); // pool_weight flow
+    processWhatsAppMessage({ phone: "u6", text: "300" }); // pool_grade flow
+    const invalidGrade = processWhatsAppMessage({ phone: "u6", text: "audit" });
+    expect(invalidGrade.poolMutated).toBeUndefined();
+    expect(invalidGrade.text).toContain("Grade A");
+  });
+});
